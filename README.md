@@ -152,7 +152,7 @@ The core stays one page; everything task-specific is a module (`dovod modules` l
 
 ## Status
 
-Version 0.4, an experiment. 0.4 added `Map[K, V]`, `sort`, several variants in one `match` arm, and diagnostics that recognise habits from other languages (`all(x for ...)`, `+=`, `xs[-1]`, `a if c else b`, `.split()`, `None`…) and say what Dovod writes instead — they came from watching other models write Dovod. Not in it yet: generics for user functions, closures, namespaces, proofs beyond examples. Related work that shares ideas: Vera (contracts + Z3 for LLM-written code), Hylo (mutable value semantics), Koka (effect types).
+Version 0.5, an experiment. 0.5: `dovod check` reports syntax errors all at once (every lexical slip, the first error of each top-level item, up to 10) instead of stopping at the first, and names a character literal with several characters inside (`'\\\\'`) as such — both from an exam where a model spent one round of checking per repeated `;`. 0.4 added `Map[K, V]`, `sort`, several variants in one `match` arm, and diagnostics that recognise habits from other languages (`all(x for ...)`, `+=`, `xs[-1]`, `a if c else b`, `.split()`, `None`…) and say what Dovod writes instead — they came from watching other models write Dovod. Not in it yet: generics for user functions, closures, namespaces, proofs beyond examples. Related work that shares ideas: Vera (contracts + Z3 for LLM-written code), Hylo (mutable value semantics), Koka (effect types).
 
 Implementation: `dovod/syntax.py` (lexer, parser) → `dovod/check.py` (types, effects, evidence rules) → `dovod/cgen.py` (C backend with ownership) → `cc`. ~2,600 lines.
 

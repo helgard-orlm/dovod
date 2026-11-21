@@ -1,0 +1,28 @@
+// 0.5: every lexical slip in one round, not one per `dovod check` (exam 21.11, Inkling 2 Mini: decimal_add, damerau, glob_match).
+fn sub_digit(d: Int, borrow: Int) -> Int
+  ex sub_digit(3, 1) == 2
+{
+  var x = d - borrow
+  if x < 0 { x = x + 10; return x }
+  return x
+}
+
+fn both(a: Bool, b: Bool) -> Bool
+  ex both(true, false) == false
+{
+  return a && b
+}
+
+fn is_escape(c: Int) -> Bool
+  ex is_escape('\\\\') == true
+{
+  return c == '\\'
+}
+
+fn sign(t: Text) -> Int
+  ex sign("-5") == -1
+{
+  var s = 1
+  if byte(t, 0) == '-' { s = -1; return s }
+  return s
+}

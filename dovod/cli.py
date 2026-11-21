@@ -230,7 +230,7 @@ def analyse(path, run_examples=True):
     try:
         items, modules = load(path)
     except DvError as ex:
-        res.diags.append(ex.diag)
+        res.diags.extend(ex.diags)
         return res
     ck = Checker(items, modules)
     res.ck = ck
@@ -375,7 +375,9 @@ def report(res, as_json, quiet_ok=False):
     for d in res.warns:
         print(d.text(), file=sys.stderr)
     if res.diags:
-        print(f"FAILED: {len(res.diags)} error(s)", file=sys.stderr)
+        shown = [d for d in res.diags if d.code != 'E-MORE']
+        hidden = sum(int(d.msg.split()[1]) for d in res.diags if d.code == 'E-MORE')
+        print(f"FAILED: {len(shown) + hidden} error(s)", file=sys.stderr)
     elif not quiet_ok:
         own = [f for f in res.fns if not f['module']]
         ex = sum(f['passed'] for f in own)

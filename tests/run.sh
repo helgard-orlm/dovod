@@ -18,6 +18,12 @@ echo "$out" | grep -q "ERROR\|runtime error\|LeakSanitizer" && { echo "FAIL: san
 echo "$out" | grep -q 'inner: Q(a: 8, t: "qz")) 2zeroyestrue' || { echo "FAIL: v02.dv output"; fail=1; }
 out=$(bin/dovod check tests/bad/v02_slips.dv 2>&1) && { echo "FAIL (should fail): v02_slips.dv"; fail=1; }
 [ "$(echo "$out" | grep -cE "^tests/bad/v02_slips.dv:[0-9]+:[0-9]+: E-(NAME|TYPE|MATCH|ARGS)")" = 8 ] || { echo "FAIL: v02_slips.dv diagnostics"; fail=1; }
+# 0.5: syntax errors are collected, not stopped at the first (lexer: all slips; parser: one per top-level item)
+out=$(bin/dovod check tests/bad/v05_lex_many.dv 2>&1) && { echo "FAIL (should fail): v05_lex_many.dv"; fail=1; }
+[ "$(echo "$out" | grep -cE "^tests/bad/v05_lex_many.dv:[0-9]+:[0-9]+: E-SYNTAX")" = 4 ] || { echo "FAIL: v05_lex_many.dv: all four lexical slips in one round"; fail=1; }
+echo "$out" | grep -F "holds exactly one character" | grep -qF "has 2" || { echo "FAIL: multi-character literal diagnostic"; fail=1; }
+out=$(bin/dovod check tests/bad/v05_parse_many.dv 2>&1) && { echo "FAIL (should fail): v05_parse_many.dv"; fail=1; }
+[ "$(echo "$out" | grep -cE "^tests/bad/v05_parse_many.dv:(7|17|33):[0-9]+: E-SYNTAX")" = 3 ] || { echo "FAIL: v05_parse_many.dv: one error per function"; fail=1; }
 # strength: body mutants. weak.dv has one example that pins the result but not the boundary
 out=$(bin/dovod weak tests/weak.dv 2>&1)
 echo "$out" | grep -q "W-WEAK: in \`grade\` no example notices if \`>=\` becomes \`>\`" || { echo "FAIL: weak.dv boundary mutant not reported"; fail=1; }

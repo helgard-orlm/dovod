@@ -25,9 +25,27 @@ class Diag:
 
 
 class DvError(Exception):
-    def __init__(self, diag):
-        super().__init__(diag.text())
+    """One or more diagnostics. Syntax errors are collected (up to MAX_DIAGS), not stopped at the first:
+    one habit (`;`, `&&`) repeated N times must cost one fix, not N rounds of `dovod check`."""
+
+    def __init__(self, diag, more=()):
+        self.diags = [diag, *more]
+        super().__init__('\n'.join(d.text() for d in self.diags))
         self.diag = diag
+
+
+MAX_DIAGS = 10
+
+
+def capped(diags):
+    """At most MAX_DIAGS diagnostics; the rest are counted in one closing line."""
+    if len(diags) <= MAX_DIAGS:
+        return diags
+    last = diags[MAX_DIAGS - 1]
+    rest = len(diags) - MAX_DIAGS
+    return diags[:MAX_DIAGS] + [Diag('E-MORE', last.file, last.line, last.col,
+                                     f"and {rest} more syntax error(s) not shown",
+                                     "fix the ones above (often the same habit), then check again")]
 
 
 class Node:
@@ -43,6 +61,8 @@ KEYWORDS = {
     'uses', 'need', 'give', 'ex', 'assume', 'with',
     'module', 'effect', 'native', 'extern',
 }
+
+TOP_ITEMS = ('fn', 'record', 'enum', 'const', 'use', 'module', 'effect', 'native', 'extern')
 
 TOK_RE = re.compile(r'''
  (?P<ws>[ \t\r]+)|(?P<com>//[^\n]*)|(?P<nl>\n)|
@@ -92,78 +112,108 @@ PY_WORDS = {
 ESC = {'n': '\n', 't': '\t', 'r': '\r', '\\': '\\', '"': '"', '0': '\0'}
 
 
+CHR_MANY = re.compile(r"'((?:[^'\\\n]|\\.){2,})'")
+
+
+def chr_many_diag(lit, file, line, col):
+    """`'ab'`, `'\\\\'`: a character literal with more than one character inside."""
+    units = re.findall(r'\\.|.', lit[1:-1])
+    shown = ' '.join(f"`{u}`" for u in units)
+    if all(u == '\\\\' for u in units):
+        fix = "one backslash byte is '\\\\' (two characters in the source: backslash, backslash)"
+    else:
+        fix = "keep exactly one character between ' ' (escapes: '\\n' '\\t' '\\\\' '\\''); several characters are Text: \"...\""
+    return Diag('E-SYNTAX', file, line, col,
+                f"a character literal holds exactly one character; {lit} has {len(units)}: {shown}", fix)
+
+
 def lex(src, file):
     toks, pos, line, lstart, depth = [], 0, 1, 0, 0
+    errs = []
     n = len(src)
     while pos < n:
         m = TOK_RE.match(src, pos)
         col = pos - lstart + 1
         if not m:
-            raise DvError(Diag('E-SYNTAX', file, line, col, f"unexpected character {src[pos]!r}",
-                               LEX_HINT.get(src[pos:pos + 2]) or LEX_HINT.get(src[pos])))
-        kind, val = m.lastgroup, m.group()
-        if kind == 'nl':
-            if depth == 0 and toks and toks[-1].kind != 'nl':
-                toks.append(Tok('nl', '\n', file, line, col, pos))
-            line += 1
-            lstart = m.end()
-        elif kind in ('ws', 'com'):
-            pass
-        elif kind == 'id':
-            if val in KEYWORDS:
-                toks.append(Tok('kw', val, file, line, col, pos))
-            elif val[0].isupper():
-                toks.append(Tok('ty', val, file, line, col, pos))
+            many = CHR_MANY.match(src, pos) if src[pos] == "'" else None
+            if many:
+                errs.append(chr_many_diag(many.group(), file, line, col))
+                pos = many.end()
             else:
-                toks.append(Tok('id', val, file, line, col, pos))
-        elif kind == 'str':
-            body, out, i = val[1:-1], [], 0
-            while i < len(body):
-                c = body[i]
-                if c == '\\':
-                    e = body[i + 1]
-                    if e == 'x':
-                        hx = body[i + 2:i + 4]
-                        if len(hx) != 2 or any(ch not in '0123456789abcdefABCDEF' for ch in hx) or int(hx, 16) > 0x7F:
-                            raise DvError(Diag('E-SYNTAX', file, line, col, "`\\x` needs two hex digits 00..7F"))
-                        out.append(chr(int(hx, 16)))
-                        i += 4
-                        continue
-                    if e not in ESC:
-                        raise DvError(Diag('E-SYNTAX', file, line, col, f"unknown escape \\{e}",
-                                           'use one of \\n \\t \\r \\\\ \\" \\0 \\xNN'))
-                    out.append(ESC[e])
-                    i += 2
+                two = src[pos:pos + 2] in LEX_HINT
+                errs.append(Diag('E-SYNTAX', file, line, col, f"unexpected character {src[pos]!r}",
+                                 LEX_HINT.get(src[pos:pos + 2]) or LEX_HINT.get(src[pos])))
+                pos += 2 if two else 1
+            continue
+        kind, val = m.lastgroup, m.group()
+        try:
+            if kind == 'nl':
+                if depth == 0 and toks and toks[-1].kind != 'nl':
+                    toks.append(Tok('nl', '\n', file, line, col, pos))
+                line += 1
+                lstart = m.end()
+            elif kind in ('ws', 'com'):
+                pass
+            elif kind == 'id':
+                if val in KEYWORDS:
+                    toks.append(Tok('kw', val, file, line, col, pos))
+                elif val[0].isupper():
+                    toks.append(Tok('ty', val, file, line, col, pos))
                 else:
-                    out.append(c)
-                    i += 1
-            toks.append(Tok('str', ''.join(out), file, line, col, pos))
-        elif kind == 'chr':
-            body = val[1:-1]
-            ch = ESC.get(body[1]) if body[0] == '\\' else body
-            if body[0] == '\\' and body[1] == "'":
-                ch = "'"
-            if ch is None or ord(ch) > 0x7F:
-                raise DvError(Diag('E-SYNTAX', file, line, col, "a character literal is one ASCII character: 'a', '\\n', '\\\\', '\\''",
-                                   "it is an Int (the byte value); for other bytes write the number"))
-            toks.append(Tok('int', ord(ch), file, line, col, pos))
-        elif kind == 'int':
-            v = int(val)
-            if v > 2 ** 63 - 1:
-                raise DvError(Diag('E-SYNTAX', file, line, col, "integer literal does not fit Int (64-bit)"))
-            toks.append(Tok('int', v, file, line, col, pos))
-        elif kind == 'float':
-            v = float(val)
-            if v in (float('inf'),):
-                raise DvError(Diag('E-SYNTAX', file, line, col, "float literal out of range"))
-            toks.append(Tok('float', v, file, line, col, pos))
-        else:
-            if val in '([':
-                depth += 1
-            elif val in ')]':
-                depth = max(0, depth - 1)
-            toks.append(Tok('op', val, file, line, col, pos))
+                    toks.append(Tok('id', val, file, line, col, pos))
+            elif kind == 'str':
+                body, out, i = val[1:-1], [], 0
+                while i < len(body):
+                    c = body[i]
+                    if c == '\\':
+                        e = body[i + 1]
+                        if e == 'x':
+                            hx = body[i + 2:i + 4]
+                            if len(hx) != 2 or any(ch not in '0123456789abcdefABCDEF' for ch in hx) or int(hx, 16) > 0x7F:
+                                raise DvError(Diag('E-SYNTAX', file, line, col, "`\\x` needs two hex digits 00..7F"))
+                            out.append(chr(int(hx, 16)))
+                            i += 4
+                            continue
+                        if e not in ESC:
+                            raise DvError(Diag('E-SYNTAX', file, line, col, f"unknown escape \\{e}",
+                                               'use one of \\n \\t \\r \\\\ \\" \\0 \\xNN'))
+                        out.append(ESC[e])
+                        i += 2
+                    else:
+                        out.append(c)
+                        i += 1
+                toks.append(Tok('str', ''.join(out), file, line, col, pos))
+            elif kind == 'chr':
+                body = val[1:-1]
+                ch = ESC.get(body[1]) if body[0] == '\\' else body
+                if body[0] == '\\' and body[1] == "'":
+                    ch = "'"
+                if ch is None or ord(ch) > 0x7F:
+                    raise DvError(Diag('E-SYNTAX', file, line, col, "a character literal is one ASCII character: 'a', '\\n', '\\\\', '\\''",
+                                       "it is an Int (the byte value); for other bytes write the number"))
+                toks.append(Tok('int', ord(ch), file, line, col, pos))
+            elif kind == 'int':
+                v = int(val)
+                if v > 2 ** 63 - 1:
+                    raise DvError(Diag('E-SYNTAX', file, line, col, "integer literal does not fit Int (64-bit)"))
+                toks.append(Tok('int', v, file, line, col, pos))
+            elif kind == 'float':
+                v = float(val)
+                if v in (float('inf'),):
+                    raise DvError(Diag('E-SYNTAX', file, line, col, "float literal out of range"))
+                toks.append(Tok('float', v, file, line, col, pos))
+            else:
+                if val in '([':
+                    depth += 1
+                elif val in ')]':
+                    depth = max(0, depth - 1)
+                toks.append(Tok('op', val, file, line, col, pos))
+        except DvError as ex:   # a bad literal: note it, keep lexing
+            errs.extend(ex.diags)
         pos = m.end()
+    if errs:
+        errs = capped(errs)
+        raise DvError(errs[0], errs[1:])
     toks.append(Tok('nl', '\n', file, line, 1, pos))
     toks.append(Tok('eof', '', file, line, 1, pos))
     return toks
@@ -245,18 +295,38 @@ class Parser:
 
     # -- top level
     def parse_file(self):
-        items = []
+        items, errs = [], []
         self.skip_nl()
         while not self.at('eof'):
             tok = self.peek()
-            if tok.kind != 'kw' or tok.val not in ('fn', 'record', 'enum', 'const', 'use', 'module', 'effect',
-                                                   'native', 'extern'):
-                self.fail("expected a top-level item: fn, record, enum, const or use",
-                          PY_WORDS.get(tok.val) if tok.kind == 'id' else
-                          ("statements live inside `fn main() uses io { ... }`" if tok.kind != 'nl' else None))
-            items.append(getattr(self, 'p_' + tok.val)())
+            try:
+                if tok.kind != 'kw' or tok.val not in TOP_ITEMS:
+                    self.fail("expected a top-level item: fn, record, enum, const or use",
+                              PY_WORDS.get(tok.val) if tok.kind == 'id' else
+                              ("statements live inside `fn main() uses io { ... }`" if tok.kind != 'nl' else None))
+                items.append(getattr(self, 'p_' + tok.val)())
+            except DvError as ex:
+                # Report the first error of this item, then go on with the next item that starts a line:
+                # one error per item, so a habit repeated in several functions shows up in one round.
+                errs.extend(ex.diags)
+                if len(errs) > MAX_DIAGS:
+                    break
+                self.resync(tok)
             self.skip_nl()
+        if errs:
+            errs = capped(errs)
+            raise DvError(errs[0], errs[1:])
         return items
+
+    def resync(self, start):
+        """Skip to the next top-level item written at the start of a line (after the one that failed)."""
+        if self.peek() is start:
+            self.i += 1
+        while not self.at('eof'):
+            tok = self.peek()
+            if tok.kind == 'kw' and tok.val in TOP_ITEMS and tok.col == 1 and self.t[self.i - 1].kind == 'nl':
+                return
+            self.i += 1
 
     def p_use(self):
         at = self.next()

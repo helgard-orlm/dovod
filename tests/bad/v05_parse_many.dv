@@ -1,0 +1,36 @@
+// 0.5: one syntax error per top-level item, all items in one round.
+fn grade(n: Int) -> Text
+  ex grade(90) == "A"
+{
+  if n >= 90 {
+    return "A"
+  } elif n >= 80 {
+    return "B"
+  }
+  return "C"
+}
+
+fn count_up(n: Int) -> Int
+  ex count_up(3) == 3
+{
+  var c = 0
+  for i in 0..n:
+    c = c + 1
+  return c
+}
+
+fn ok(n: Int) -> Int
+  ex ok(1) == 2
+{
+  return n + 1
+}
+
+fn tri(n: Int) -> Int
+  ex tri(3) == 6
+{
+  var s = 0
+  for i in 0..n + 1 {
+    s += i
+  }
+  return s
+}

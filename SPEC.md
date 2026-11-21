@@ -1,4 +1,4 @@
-# Dovod 0.4 — the whole language
+# Dovod 0.5 — the whole language
 
 Dovod ("довод": an argument, a piece of evidence) is a small compiled language designed for AI
 agents to write and for humans to trust. This file is the complete specification; read it once and
@@ -251,6 +251,7 @@ rand_int(lo, hi) -> Int              uses rand      // inclusive
 
 ```
 dovod check FILE [--json]   static checks + run all examples. Diagnostics: file:line:col, code, msg, fix.
+                            Syntax errors come all at once (every lexical slip; the first error of each top-level item; at most 10, then `E-MORE`): fix them all before checking again.
 dovod run FILE [ARGS…]      check, compile (-O2), run
 dovod build FILE [-o OUT] [--target native|win64|win32]
                             check, compile to a binary; win64/win32 = Windows .exe (needs MinGW)
@@ -285,7 +286,7 @@ shells, whether the task was understood) — say so to the human instead of "all
 | `f"n = {n}"`, `str(n)`             | `"n = " + show(n)`                                                     |
 | `sorted(xs)`, `dict`, `set`        | `sort(xs)`, `Map[K, V]`, `Map[K, Bool]`                                |
 
-## Not in 0.4 (deliberately small)
+## Not in 0.5 (deliberately small)
 
 (`with` became a keyword in 0.2.) Generics for user functions, closures, namespaces, a formatter, proofs
 beyond examples. Network, processes, files beyond read/write, Unicode text, JSON and dates are modules
