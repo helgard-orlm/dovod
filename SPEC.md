@@ -255,6 +255,9 @@ dovod check FILE [--json]   static checks + run all examples. Diagnostics: file:
 dovod run FILE [ARGS…]      check, compile (-O2), run
 dovod build FILE [-o OUT] [--target native|win64|win32]
                             check, compile to a binary; win64/win32 = Windows .exe (needs MinGW)
+dovod build FILE --target wasm --export f,g [-o OUT.wasm]
+                            a WebAssembly module for a web page: pure Text -> Text functions f, g
+                            (`dovod spec wasm` — the page side)
 dovod build FILE --target arduino [-o DIR] [--fqbn BOARD]
                             a sketch folder for a microcontroller board (module `mcu`: `dovod spec mcu`)
 dovod trust FILE [--witness W.dv] [--json]

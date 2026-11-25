@@ -679,6 +679,9 @@ def main(argv=None):
         if a[0] == 'modules':
             print(open(os.path.join(ROOT, 'MODULES.md'), encoding='utf-8').read())
             return 0
+        if a[0] == 'wasm':
+            print(open(os.path.join(ROOT, 'dovod', 'wasm', 'README.md'), encoding='utf-8').read())
+            return 0
         mf = find_module(a[0], os.path.join(os.getcwd(), 'x.dv'))
         if mf is None:
             print(f"no module `{a[0]}` (see `dovod modules`)", file=sys.stderr)

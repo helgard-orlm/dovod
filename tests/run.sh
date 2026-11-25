@@ -188,5 +188,13 @@ if command -v x86_64-w64-mingw32-gcc >/dev/null; then  # cross builds: a Windows
   bin/dovod build examples/prices.dv --target win64 -o "$t/pr" >/dev/null 2>&1 || { echo "FAIL: win64 build of prices.dv (ui on Windows)"; fail=1; }
   rm -f "$t"/p.exe "$t"/w.exe "$t"/pr.exe; rmdir "$t"
 fi
+if command -v clang >/dev/null && command -v node >/dev/null && [ -d /usr/include/wasm32-wasi ]; then  # a page calls Dovod
+  t=$(mktemp -d)
+  if bin/dovod build tests/wasm/twice.dv --target wasm --export twice,short -o "$t/t.wasm" >/dev/null 2>&1; then
+    node tests/wasm/check.js "$t/t.wasm" || { echo "FAIL: wasm calls / Unicode / trap"; fail=1; }
+  else echo "FAIL: wasm build of tests/wasm/twice.dv"; fail=1; fi
+  bin/dovod build tests/wasm/twice.dv --target wasm --export nope -o "$t/x.wasm" 2>&1 | grep -q "no function" || { echo "FAIL: wasm --export of a missing function"; fail=1; }
+  rm -f "$t"/t.wasm "$t"/x.wasm "$t"/x.wasm.c; rmdir "$t"
+fi
 [ $fail = 0 ] && echo "all tests passed"
 exit $fail

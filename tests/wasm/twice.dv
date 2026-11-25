@@ -1,0 +1,13 @@
+// --target wasm: Text in and out across the page boundary (UTF-8), a trap thrown into JavaScript
+fn twice(t: Text, u: Text) -> Text
+  ex twice("a", "b") == "aab"
+{
+  return t + t + u
+}
+
+fn short(t: Text) -> Text
+  need len(t) < 5
+  ex short("ab") == "ba"
+{
+  return slice(t, 1, 2) + slice(t, 0, 1)
+}
