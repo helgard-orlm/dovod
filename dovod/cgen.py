@@ -64,8 +64,9 @@ class Scope:
 
 
 class CGen:
-    def __init__(self, ck, mode, target='native'):
+    def __init__(self, ck, mode, target='native', exports=()):
         self.ck, self.mode, self.target = ck, mode, target
+        self.exports = list(exports)   # --target wasm: pure Text -> Text functions the page may call
         self.stubs = []          # extern functions whose module has no native code for this target
         self.types = []          # composite (tuple) types in registration order
         self.heap_cache = {}
@@ -857,6 +858,27 @@ class CGen:
         bodies.extend(self.declbuf + self.buf)
         bodies.append("}")
 
+    def wasm_exports(self):
+        # Text crosses as UTF-8 bytes in the instance's memory: the page asks dv_in(k, n) for a buffer per
+        # argument, writes the bytes, calls dv_call_NAME(n0, n1, ...) and reads dv_out_ptr()/dv_out_len().
+        # Arguments are borrowed by the function (freed here after the call); the result lives until the next call.
+        out = ["static dv_text dv_wa_args[8]; static dv_text dv_res;",
+               '__attribute__((export_name("dv_in"))) char* dv_in(int k, int n) {',
+               '  if (k < 0 || k >= 8) dv_trap("dv_in: argument index out of range", "wasm");',
+               '  free(dv_wa_args[k].p); dv_wa_args[k].p = dv_alloc((size_t)n); dv_wa_args[k].n = n; return dv_wa_args[k].p; }',
+               '__attribute__((export_name("dv_out_ptr"))) char* dv_out_ptr(void) { return dv_res.p; }',
+               '__attribute__((export_name("dv_out_len"))) int dv_out_len(void) { return (int)dv_res.n; }']
+        for name in self.exports:
+            f = self.ck.fns[name]
+            k = len(f.params)
+            out.append(f'__attribute__((export_name("dv_call_{name}"))) int dv_call_{name}('
+                       + (', '.join(f'int n{i}' for i in range(k)) or 'void') + ') {')
+            out.append('  free(dv_res.p); dv_res.p = NULL; dv_res.n = 0;')
+            out.append(f"  dv_res = F_{name}(" + ', '.join(f'dv_wa_args[{i}]' for i in range(k)) + ');')
+            out.append(f"  for (int i = 0; i < {k}; i++) {{ free(dv_wa_args[i].p); dv_wa_args[i].p = NULL; dv_wa_args[i].n = 0; }}")
+            out.append('  return (int)dv_res.n; }')
+        return out
+
     def program(self):
         ck = self.ck
         consts = []
@@ -932,6 +954,8 @@ class CGen:
         else:
             if self.target == 'arduino':   # the sketch's setup() calls this
                 main.append("void dovod_main(void) { F_main(); }")
+            elif self.target == 'wasm':    # the page calls exported functions; `main` is not run
+                main.extend(self.wasm_exports())
             else:
                 main.append("int main(int argc, char** argv) { dv_argc = argc; dv_argv = argv; F_main(); return 0; }")
             covdef = ["#define DV_COV(i)", "#define DV_STEP"]

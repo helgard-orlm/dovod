@@ -5,7 +5,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#ifdef __wasm__
+// In the browser the page owns the loop and examples are not run there, so there is no setjmp;
+// a trap is thrown into JavaScript (the page then starts a fresh instance).
+typedef int jmp_buf[1];
+#define setjmp(b) 0
+#define longjmp(b, v) __builtin_trap()
+__attribute__((import_module("env"), import_name("dv_trap"))) _Noreturn void dv_js_trap(const char* p, int n);
+#else
 #include <setjmp.h>
+#endif
 #include <time.h>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -51,6 +60,10 @@ static _Noreturn void dv_trap(const char* msg, const char* loc) {
 #ifdef ARDUINO
     dv_hw_trap(msg, loc);
     for (;;) { }
+#elif defined(__wasm__)
+    char b[700];
+    int n = snprintf(b, sizeof b, "%s (at %s)", msg, loc);
+    dv_js_trap(b, n < (int)sizeof b ? n : (int)sizeof b - 1);
 #else
     fflush(stdout);
     fprintf(stderr, "trap: %s (at %s)\n", msg, loc);

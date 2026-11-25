@@ -121,7 +121,8 @@ def leading_comment(src):
     return '\n'.join(out)
 
 
-TARGETS = {'native': 'cc', 'win64': 'x86_64-w64-mingw32-gcc', 'win32': 'i686-w64-mingw32-gcc', 'arduino': None}
+TARGETS = {'native': 'cc', 'win64': 'x86_64-w64-mingw32-gcc', 'win32': 'i686-w64-mingw32-gcc', 'arduino': None,
+           'wasm': 'clang'}
 DESKTOP = ['native', 'win64', 'win32']   # where a module's native code is assumed to work unless it says `targets`
 
 # the sketch next to dovod_prog.c: the only place that touches the Arduino API
@@ -598,6 +599,38 @@ def cmd_card(ck, path):
                 print(f"  assume \"{it.assume[0]}\"")
 
 
+def wasm_exports_ok(ck, names):
+    """--export NAMES: each must be a pure function whose parameters and result are all Text."""
+    for n in names:
+        f = ck.fns.get(n)
+        if f is None:
+            raise SystemExit(f"--export: no function `{n}`")
+        if f.uses or f.ret != 'Text' or any(t != 'Text' for _, t in f.params) or len(f.params) > 8:
+            raise SystemExit(f"--export: `{n}` must be pure and take/return only Text (at most 8 parameters); "
+                             "the page and the program exchange text (e.g. JSON)")
+
+
+def build_wasm(res, out, exports, opt='-O2'):
+    if not exports:
+        raise SystemExit("--target wasm needs --export f,g: the pure Text -> Text functions the page will call")
+    wasm_exports_ok(res.ck, exports)
+    if shutil.which('clang') is None or shutil.which('wasm-ld') is None and not os.path.exists('/usr/lib/llvm-19/bin/wasm-ld'):
+        raise SystemExit("target wasm needs clang + wasm-ld + wasi-libc (Debian/Parrot: apt install clang lld wasi-libc)")
+    csrc = CGen(res.ck, 'run', 'wasm', exports).program()
+    cfile = out + '.c'
+    with open(cfile, 'w') as f:
+        f.write(csrc)
+    r = subprocess.run(['clang', '--target=wasm32-wasi', '-std=gnu11', opt, '-w', '-nostartfiles',
+                        '/usr/lib/wasm32-wasi/crt1-reactor.o', '-Wl,--no-entry', '-Wl,--export=_initialize', '-Wl,-z,stack-size=8388608', '-Wl,--initial-memory=33554432',
+                        '-Wl,--max-memory=1073741824', '-Wl,--allow-undefined-file=/dev/null',
+                        '-o', out, cfile, '-lm'], capture_output=True, text=True)
+    if r.returncode != 0:
+        keep = os.path.join(tempfile.gettempdir(), 'dovod_failed.c')
+        shutil.copy(cfile, keep)
+        raise SystemExit(f"internal error: generated C did not compile for wasm (kept at {keep})\n" + r.stderr[:3000])
+    os.remove(cfile)
+
+
 def build(res, out, opt='-O2', target='native'):
     if 'main' not in res.ck.fns:
         raise SystemExit("no `fn main()` in this program; nothing to run (use `dovod check` for libraries)")
@@ -616,6 +649,9 @@ USAGE = """dovod — a language where code carries its evidence
   dovod run   FILE [ARGS...]    check, compile, run
   dovod build FILE [-o OUT] [--target native|win64|win32]
                                 check, compile to a binary (win64/win32: a Windows .exe via MinGW)
+  dovod build FILE --target wasm --export f,g [-o OUT.wasm]
+                                a WebAssembly module for a web page: the page calls the pure Text -> Text
+                                functions f, g (`dovod spec wasm` — the page side, a ready loader)
   dovod build FILE --target arduino [-o DIR] [--fqbn BOARD]
                                 write a sketch folder for a microcontroller board (see `dovod spec mcu`);
                                 with --fqbn also compile it with arduino-cli
@@ -717,6 +753,13 @@ def main(argv=None):
             if 'main' not in res.ck.fns:
                 raise SystemExit("no `fn main()` in this program")
             return build_arduino(res, out if '-o' in a else out + '_sketch', a[a.index('--fqbn') + 1] if '--fqbn' in a else None)
+        if target == 'wasm':
+            ex = [x for x in (a[a.index('--export') + 1] if '--export' in a else '').split(',') if x]
+            if not out.endswith('.wasm'):
+                out += '.wasm'
+            build_wasm(res, os.path.abspath(out), ex)
+            print(f"built {out} (exports: {', '.join(ex)}; the page: see `dovod spec wasm`)")
+            return 0
         if target != 'native' and not out.endswith('.exe'):
             out += '.exe'
         build(res, os.path.abspath(out), target=target)
