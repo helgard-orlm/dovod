@@ -875,7 +875,13 @@ class Checker:
                 for v in sc.values():
                     v.used = True
             want = tystr(exp) if exp else 'unknown (add a type annotation nearby)'
-            self.err('E-HOLE', e, f"hole `?{e.name}` needs a value of type {want}; in scope: {scope or 'nothing'}")
+            promise = ''
+            if self.cur is not None and self.pure_ctx is None:
+                n = self.cur.node
+                parts = [f"need {x.src}" for x in n.needs] + [f"give {x.src}" for x in n.gives]
+                if parts:
+                    promise = f"; `{self.cur.name}` may rely on / must keep: " + '; '.join(parts)
+            self.err('E-HOLE', e, f"hole `?{e.name}` needs a value of type {want}; in scope: {scope or 'nothing'}{promise}")
             return exp or ERR
         if k == 'NoneLit':
             if isinstance(exp, tuple) and exp[0] == 'Opt':

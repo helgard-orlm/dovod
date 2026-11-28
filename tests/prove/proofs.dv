@@ -1,0 +1,156 @@
+// Proofs beyond examples: each function below has a known outcome under `dovod prove`.
+
+// proved on every return
+fn clamp(x: Int, lo: Int, hi: Int) -> Int
+  need lo <= hi
+  give out >= lo and out <= hi
+  ex clamp(5, 0, 3) == 3
+  ex clamp(-1, 0, 3) == 0
+  ex clamp(2, 0, 3) == 2
+{
+  if x < lo {
+    return lo
+  }
+  if x > hi {
+    return hi
+  }
+  return x
+}
+
+// the examples pass, but the contract breaks for x < lo: a confirmed counterexample
+fn bad_clamp(x: Int, lo: Int, hi: Int) -> Int
+  need lo <= hi
+  give out >= lo and out <= hi
+  ex bad_clamp(5, 0, 3) == 3
+  ex bad_clamp(2, 0, 3) == 2
+{
+  if x > hi {
+    return hi
+  }
+  return x
+}
+
+// traps on the empty list
+fn first(xs: List[Int]) -> Int
+  ex first([4, 5]) == 4
+{
+  return xs[0]
+}
+
+// the same with a `need`: proved
+fn first_safe(xs: List[Int]) -> Int
+  need len(xs) > 0
+  ex first_safe([4, 5]) == 4
+{
+  return xs[0]
+}
+
+// a loop: the invariants s >= 0 and i >= 0 are found without being written; the loop ends
+fn sum_to(n: Int) -> Int
+  need n >= 0
+  give out >= 0
+  ex sum_to(3) == 6
+  ex sum_to(0) == 0
+{
+  var s = 0
+  var i = 0
+  while i < n {
+    i = i + 1
+    s = s + i
+  }
+  return s
+}
+
+// binary search: every index is in range and the loop ends
+fn find_sorted(xs: List[Int], x: Int) -> Int
+  give out >= -1 and out < len(xs)
+  ex find_sorted([1, 3, 5, 7], 5) == 2
+  ex find_sorted([1, 3, 5, 7], 4) == -1
+  ex find_sorted([], 4) == -1
+  ex find_sorted([1, 3, 5, 7], 1) == 0
+  ex find_sorted([1, 3, 5, 7], 7) == 3
+{
+  var lo = 0
+  var hi = len(xs) - 1
+  while lo <= hi {
+    let mid = (lo + hi) / 2
+    if xs[mid] == x {
+      return mid
+    }
+    if xs[mid] < x {
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  return -1
+}
+
+// division by a parameter that may be zero
+fn per(total: Int, n: Int) -> Int
+  ex per(10, 2) == 5
+{
+  return total / n
+}
+
+// says nothing: true whatever the body returns
+fn is_pos(x: Int) -> Bool
+  give out == true or out == false
+  ex is_pos(3) == true
+  ex is_pos(-3) == false
+{
+  return x > 0
+}
+
+// a loop whose end the prover cannot show (Collatz)
+fn steps(n: Int) -> Int
+  need n >= 1
+  ex steps(1) == 0
+  ex steps(6) == 8
+{
+  var k = n
+  var c = 0
+  while k != 1 {
+    if k % 2 == 0 {
+      k = k / 2
+    } else {
+      k = 3 * k + 1
+    }
+    c = c + 1
+  }
+  return c
+}
+
+// a call whose need holds: proved at the call site
+fn middle(v: Int) -> Int
+  give out >= 0 and out <= 10
+  ex middle(50) == 10
+  ex middle(5) == 5
+{
+  return clamp(v, 0, 10)
+}
+
+// a call whose need does not hold for every v (v > 0 breaks lo <= hi)
+fn upto(v: Int) -> Int
+  ex upto(0) == 0
+  ex upto(-3) == -3
+{
+  return clamp(v, v, 0)
+}
+
+// soundness: a call that can only fail (constants 10 > 0) on a branch the examples never take
+// must not make claims in OTHER functions "proved"
+fn never(v: Int) -> Int
+  ex never(1) == 1
+{
+  if v > 1000 {
+    return clamp(v, 10, 0)
+  }
+  return v
+}
+
+fn after_never(xs: List[Int]) -> Int
+  ex after_never([7]) == 7
+{
+  return xs[0]
+}

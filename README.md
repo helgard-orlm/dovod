@@ -92,6 +92,30 @@ the failing example, was written by Claude — so it is not an independent autho
 requirement the task never stated ("overflow gives `none`"); trapping on overflow is normal Dovod behavior.
 A real witness comes from someone else and checks what the task actually asks.
 
+### Proofs: every input, not a few
+
+Examples check a function at a few points. With the Z3 solver installed, `dovod check` also tries to show
+the function's claims for **every** input — each `give`, each callee's `need` at the call, and that no
+index, `slice` or division can trap; loops of pure functions must be shown to end. The author writes
+nothing extra: simple loop invariants (`i >= 0`, "only grows", `i <= n`) are found automatically. A claim
+that fails comes with an input, and `dovod prove` runs that input to confirm it:
+
+```
+$ dovod prove tests/prove/proofs.dv
+tests/prove/proofs.dv:30:3: COUNTER give: `give out >= lo and out <= hi` on this `return` — fails for bad_clamp(x=-1, lo=0, hi=0)
+    confirmed — running it traps: give failed: out >= lo and out <= hi — result of bad_clamp (at proofs.dv:23)
+...
+tests/prove/proofs.dv:113:3: LOOP in `steps`: not shown to end — no measure from the condition shrinks on every pass
+11 of 17 claims hold for every input; 6 have a counterexample (6 confirmed by running), 0 are open.
+```
+
+`bad_clamp` passes both of its examples; the prover found the input they miss. On the code in this
+repository and the dvig game engine written in Dovod, it shows 149 of 386 non-trivial claims (39%) for
+every input; all 21 counterexamples it found trapped when run, none was a false alarm. Most counterexamples are not bugs in a program but a missing `need` — a function that relies
+on its caller and does not say so. What a proof does **not** cover: Int overflow, Float, Map keys, what a
+Text or List contains (only lengths are known), and whether the contract says what you meant (a proof is
+as strong as the `give` it proves). Run-time checks stay on.
+
 ## Exam: a model that has never seen Dovod
 
 `exam/exam.py`: the model gets only SPEC.md and a task, sees `dovod check` output, up to 5 attempts;
@@ -152,7 +176,8 @@ The core stays one page; everything task-specific is a module (`dovod modules` l
 
 ## Status
 
-Version 0.5, an experiment. 0.5: `dovod check` reports syntax errors all at once (every lexical slip, the first error of each top-level item, up to 10) instead of stopping at the first, and names a character literal with several characters inside (`'\\\\'`) as such — both from an exam where a model spent one round of checking per repeated `;`. 0.4 added `Map[K, V]`, `sort`, several variants in one `match` arm, and diagnostics that recognise habits from other languages (`all(x for ...)`, `+=`, `xs[-1]`, `a if c else b`, `.split()`, `None`…) and say what Dovod writes instead — they came from watching other models write Dovod. Not in it yet: generics for user functions, closures, namespaces, proofs beyond examples. Related work that shares ideas: Vera (contracts + Z3 for LLM-written code), Hylo (mutable value semantics), Koka (effect types).
+Version 0.6, an experiment. 0.6: proofs beyond examples (`dovod prove`, a `proof` column in `trust`, a line in `check`;
+optional, needs Z3), and a hole `?name` names the contract the value must keep. 0.5: `dovod check` reports syntax errors all at once (every lexical slip, the first error of each top-level item, up to 10) instead of stopping at the first, and names a character literal with several characters inside (`'\\\\'`) as such — both from an exam where a model spent one round of checking per repeated `;`. 0.4 added `Map[K, V]`, `sort`, several variants in one `match` arm, and diagnostics that recognise habits from other languages (`all(x for ...)`, `+=`, `xs[-1]`, `a if c else b`, `.split()`, `None`…) and say what Dovod writes instead — they came from watching other models write Dovod. Not in it yet: generics for user functions, closures, namespaces, hand-written proofs. Related work that shares ideas: Vera (contracts + Z3 for LLM-written code), Hylo (mutable value semantics), Koka (effect types).
 
 Implementation: `dovod/syntax.py` (lexer, parser) → `dovod/check.py` (types, effects, evidence rules) → `dovod/cgen.py` (C backend with ownership) → `cc`. ~2,600 lines.
 

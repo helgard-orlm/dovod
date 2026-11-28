@@ -1,4 +1,4 @@
-# Dovod 0.5 — the whole language
+# Dovod 0.6 — the whole language
 
 Dovod ("довод": an argument, a piece of evidence) is a small compiled language designed for AI
 agents to write and for humans to trust. This file is the complete specification; read it once and
@@ -13,6 +13,7 @@ you can write Dovod. Files end in `.dv`. The compiler emits C and builds a nativ
 | reads code in fragments                         | no globals, no references, no hidden effects: a signature tells all       |
 | makes small slips (wrong name, missed case)     | no shadowing, no unused names, exhaustive `match`, no implicit conversion |
 | writes examples that look at too little         | `dovod weak` lists every small change to the code that no example notices |
+| checks a few inputs and misses the rest         | the compiler tries to prove each contract and "cannot trap" for every input; a counterexample is run to confirm it |
 | hands code to a human who will not read it      | `dovod trust` prints what the program can touch and what is taken on faith|
 | has never seen this language                    | one way to do each thing; the spec is this file                           |
 
@@ -128,6 +129,22 @@ where the code could be wrong and every example would still pass: add an example
 leave it when the change cannot matter (`max(ms, 0)` vs `max(ms, 1)` before `/ 1000`). Strength is
 information, not an error — but compare whole values (`ex f(x) == Rec(...)` or `== base() with { n: 2 }`)
 rather than one field, and try the boundaries; that is what raises it.
+
+**Proofs** (when the Z3 solver is installed: `apt install python3-z3` or `pip install z3-solver`).
+Examples check a few inputs; `check` also tries to show claims for **every** input, with nothing to write:
+each `give` on every `return`, each callee's `need` at every call, no index/`byte`/`slice` out of range,
+no division by zero, no `pop` on an empty list, `from_byte` in 0..255, every `trap(...)` in a pure function
+unreachable, and every `while` loop of a pure function ends (a measure from its condition shrinks on each
+pass). Loop invariants of simple shapes (`i >= 0`, "only grows", `i <= n`, two counters that step together)
+are found by themselves. Each claim ends up **proved**, **counterexample** (an input that breaks it —
+`dovod prove` runs that input and says "confirmed" when the run really traps) or **open** (true or not, the
+prover could not tell). Counterexamples are mostly a missing `need`: say which inputs a function accepts.
+`W-GIVE-FAILS` — the body can break its own `give`; `W-EMPTY-GIVE` — a `give` that holds whatever the body
+returns (`give out == true or out == false`) says nothing. `trust` shows `proved/claims` per function.
+**What a proof means, plainly:** whenever the function returns, the claim is true. It does not cover Int
+overflow (a proved function can still trap on huge numbers), Float, Map keys (`m[k]`), what a Text or List
+*contains* (only lengths are known), or whether the contract says what you meant — a proof is exactly as
+strong as the `give` it proves. Run-time checks stay on. `DOVOD_PROOFS=0` skips the proofs in `check`.
 
 Effects: `io` (console) · `fs_read` · `fs_write` · `env` (arguments) · `clock` · `rand`, plus the
 effects of the modules a program `use`s. There is no other way to reach the outside world, so the
@@ -263,6 +280,8 @@ dovod build FILE --target arduino [-o DIR] [--fqbn BOARD]
 dovod trust FILE [--witness W.dv] [--json]
                             the ledger: capabilities, per-function status, what is taken on faith
 dovod weak FILE             every small change to the code that no example notices (see Strength)
+dovod prove FILE [--open] [--json]
+                            claims shown for every input; counterexamples, each run to confirm it (see Proofs)
 dovod card FILE             interface only: signatures, contracts, two examples each — hand this to
                             another agent instead of the source
 dovod spec                  this file
@@ -272,7 +291,7 @@ dovod modules               the modules; `dovod spec NAME` — a module's page; 
 Workflow for an agent: write the signature and the examples first, put `?todo` in the body, run
 `check`, read the diagnostics (`--json` for machines), fill in, repeat until `OK`; then read
 `trust` and remove every `partial` and every avoidable `assume`; then run `weak` and pin down what
-it lists. The ledger ends with what no example can reach (the C runtime, an effect's native code, the
+it lists; then `prove`: add the `need` each counterexample asks for, or handle that input. The ledger ends with what no example can reach (the C runtime, an effect's native code, the
 shells, whether the task was understood) — say so to the human instead of "all checked".
 
 ## Coming from Python (the compiler says the same when it sees these)
@@ -289,10 +308,10 @@ shells, whether the task was understood) — say so to the human instead of "all
 | `f"n = {n}"`, `str(n)`             | `"n = " + show(n)`                                                     |
 | `sorted(xs)`, `dict`, `set`        | `sort(xs)`, `Map[K, V]`, `Map[K, Bool]`                                |
 
-## Not in 0.5 (deliberately small)
+## Not in 0.6 (deliberately small)
 
-(`with` became a keyword in 0.2.) Generics for user functions, closures, namespaces, a formatter, proofs
-beyond examples. Network, processes, files beyond read/write, Unicode text, JSON and dates are modules
+(`with` became a keyword in 0.2.) Generics for user functions, closures, namespaces, a formatter, hand-written
+proofs (the prover's are automatic and stop at what it can show). Network, processes, files beyond read/write, Unicode text, JSON and dates are modules
 (`dovod modules`). Known gap: calls made only inside `ex`/`need`/`give` are not
 counted in the ledger's "rests on assumed".
 

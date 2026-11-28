@@ -10,6 +10,7 @@ import tempfile
 from .syntax import parse, Diag, DvError
 from .check import Checker, tystr
 from .cgen import CGen
+from . import prove as provemod
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -223,10 +224,12 @@ class Result:
         self.ck = None
         self.ok = False
         self.bm_partial = False
+        self.proof = None
 
 
-def analyse(path, run_examples=True):
-    """Static check, then (if clean) compile and run every example with coverage."""
+def analyse(path, run_examples=True, probe=None):
+    """Static check, then (if clean) compile and run every example with coverage.
+    probe = a set of function names: run only their examples, skip strength (used to confirm counterexamples)."""
     res = Result()
     try:
         items, modules = load(path)
@@ -251,6 +254,7 @@ def analyse(path, run_examples=True):
             rep[f.name]['status'] = 'extern'
     if run_examples:
         gen = CGen(ck, 'test', 'native')
+        gen.probe = probe
         csrc = gen.program()
         tmp = tempfile.mkdtemp(prefix='dovod_')
         try:
@@ -391,6 +395,9 @@ def report(res, as_json, quiet_ok=False):
             print(f"strength: the examples notice {kl} of {mt} small changes to the code"
                   + (f" — `dovod weak` lists the {mt - kl} they miss" if kl < mt else '')
                   + (" (time limit hit: not all changes were tried)" if res.bm_partial else ''))
+        pl = proof_line(res)
+        if pl:
+            print(pl)
 
 
 def manifest(ck):
@@ -449,7 +456,7 @@ def cmd_trust(res, path, witness=None):
     print()
     shown = [f for f in res.fns if not f['module']]
     w = max([len('function')] + [len(f['name']) for f in shown])
-    print(f"  {'function'.ljust(w)}  status          examples  blocks  strength  notes")
+    print(f"  {'function'.ljust(w)}  status          examples  blocks  strength  proof   notes")
     for f in shown:
         st = f['status']
         exs = f"{f['passed']}/{f['examples']}" if st not in ('shell', 'assumed') or f['examples'] else '-'
@@ -468,7 +475,13 @@ def cmd_trust(res, path, witness=None):
         if f['rests_on']:
             notes.append("rests on assumed: " + ', '.join(f['rests_on']))
         sg = f"{f['killed']}/{f['mutants']}" if f['mutants'] else '-'
-        print(f"  {f['name'].ljust(w)}  {st.ljust(14)}  {exs.ljust(8)}  {bl.ljust(6)}  {sg.ljust(8)}  {'; '.join(notes)}")
+        pd = f.get('proof')
+        pf = f"{pd['proved']}/{pd['claims']}" if pd else '-'
+        if pd and pd['counter']:
+            notes.append(f"counterexample for {pd['counter']} claim(s) (dovod prove)")
+        if f.get('loops_open'):
+            notes.append("loop not shown to end: line " + ', '.join(map(str, f['loops_open'])))
+        print(f"  {f['name'].ljust(w)}  {st.ljust(14)}  {exs.ljust(8)}  {bl.ljust(6)}  {sg.ljust(8)}  {pf.ljust(6)}  {'; '.join(notes)}")
     cnt = {}
     for f in shown:
         cnt[f['status']] = cnt.get(f['status'], 0) + 1
@@ -489,6 +502,13 @@ def cmd_trust(res, path, witness=None):
         print("                 NOTE: the strength phase was cut short (time limit or a crash under a changed body):")
         print("                 not every change was tried, the strength numbers above are incomplete.")
     print("  witnessed    = also passed examples written by someone else (--witness FILE).")
+    if res.proof is not None:
+        print("  proof        = claims shown to hold for EVERY input (each `give`, each callee's `need`, no index/slice/")
+        print("                 division trap) out of all such claims; `dovod prove FILE` lists the rest. A proof covers")
+        print("                 only what the contract states, and not Int overflow.")
+        print("                 " + (proof_line(res) or ''))
+    else:
+        print("  proof        = - : the Z3 solver is not installed (`sudo apt install python3-z3`), no proofs were tried.")
     print("  summary: " + ', '.join(f"{v} {k}" for k, v in cnt.items())
           + f". Unchecked shell = {shell} of {total} function lines ({100 * shell // max(total, 1)}%).")
     assumed = [f for f in res.fns if f['assume']]
@@ -659,11 +679,152 @@ USAGE = """dovod — a language where code carries its evidence
                                 ledger: what the program can do, what is checked, what is assumed;
                                 W.dv = examples by another author (`use`s FILE)
   dovod weak  FILE              places where the code could change and no example would notice
+  dovod prove FILE [--open] [--json]
+                                claims shown for EVERY input (give, need at calls, no index/division trap,
+                                loops end), counterexamples run to confirm them; needs the Z3 solver
   dovod card  FILE              interface only (signatures, contracts, examples) for another agent
   dovod spec                    print the whole language spec (fits in one context window)
   dovod modules                 list the modules (`use NAME`); `dovod spec NAME` prints a module's page,
                                 `dovod spec modules` — how to write one
 """
+
+
+PROOF_BUDGET = 15.0     # seconds for the solver per check; past it the rest is "not tried"
+KIND_WORD = {'give': 'give', 'need': 'need at a call', 'index': 'index in range', 'slice': 'slice in range',
+             'byte': 'from_byte in 0..255', 'div': 'divisor not zero', 'pop': 'pop on a non-empty list',
+             'trap': 'trap unreachable'}
+
+
+def run_proofs(res):
+    """Proofs beyond examples (dovod/prove.py). Needs Z3; without it res.proof stays None."""
+    res.proof = None
+    if provemod.z3 is None or res.ck is None or not res.ok or os.environ.get('DOVOD_PROOFS') == '0':
+        return
+    own = {f['name'] for f in res.fns if not f['module']}
+    p = provemod.prove(res.ck, only=own, budget=PROOF_BUDGET)
+    res.proof = p
+    by = {f['name']: f for f in res.fns}
+    for o in p.obs:
+        d = by[o.fn].get('proof') or {'claims': 0, 'proved': 0, 'counter': 0, 'open': 0}
+        by[o.fn]['proof'] = d
+        d['claims'] += 1
+        d['proved' if o.status == 'proved' else 'counter' if o.status == 'refuted' else 'open'] += 1
+    for fn, s, st in p.loop_info:
+        if st != 'ends':
+            by[fn].setdefault('loops_open', []).append(s.line)
+    for fn, g in p.empty_gives:
+        res.warns.append(Diag('W-EMPTY-GIVE', g.file, g.line, g.col,
+                              f"`give {g.src}` holds whatever `{fn}` returns: it says nothing about the body",
+                              "state what the result must be (`give out >= lo and out <= hi`), or drop the line"))
+    for o in p.obs:
+        if o.status == 'refuted' and o.kind == 'give':
+            res.warns.append(Diag('W-GIVE-FAILS', o.node.file, o.node.line, o.node.col,
+                                  f"`{o.fn}` can break its own contract here, for {o.model}: {o.what.replace(' on this `return`', '')}",
+                                  f"`dovod prove {os.path.basename(o.node.file)}` runs it to confirm; then fix the body or add a `need`"))
+
+
+def proof_line(res):
+    p = res.proof
+    if p is None:
+        return None
+    real = [o for o in p.obs if not o.trivial and o.status != 'skipped']
+    pr = sum(o.status == 'proved' for o in real)
+    cx = sum(o.status == 'refuted' for o in real)
+    loops = [st for _, _, st in p.loop_info]
+    txt = f"proofs: {pr} of {len(real)} claims hold for every input"
+    if cx:
+        txt += f", {cx} have a counterexample"
+    if loops:
+        txt += f"; {sum(st == 'ends' for st in loops)} of {len(loops)} `while` loops shown to end"
+    if p.partial:
+        txt += " (time limit hit: not all claims were tried)"
+    return txt + (" — `dovod prove` lists them" if len(real) > pr or loops.count('ends') < len(loops) else '')
+
+
+def confirm(res, path, p):
+    """Run each counterexample that can be written as literals: a real trap confirms it."""
+    obs = [o for o in p.obs if o.status == 'refuted' and o.args is not None
+           and not res.ck.fns[o.fn].uses and o.fn != 'main']
+    if not obs:
+        return
+    tmp = tempfile.mkdtemp(prefix='dovod_probe_')
+    try:
+        pf = os.path.join(tmp, 'probe.dv')
+        src = [f'use "{os.path.abspath(path)}"', '']
+        names = {}
+        for i, o in enumerate(obs):
+            g = res.ck.fns[o.fn]
+            call = f"{o.fn}({', '.join(o.args)})"
+            body = f"  let _r = {call}" if g.ret != 'Void' else f"  {call}"
+            name = f"dvprobe{i}"
+            names[name] = o
+            src += [f"fn {name}() -> Bool", f"  ex {name}() == true", "{", body, "  return true", "}", ""]
+        open(pf, 'w', encoding='utf-8').write('\n'.join(src))
+        r = analyse(pf, probe=set(names))
+        if r.ck is None or any(d.code not in ('E-EXAMPLE', 'E-VACUOUS') for d in r.diags):
+            return                      # the probe did not build: leave them unconfirmed
+        trapped = {}
+        for d in r.diags:
+            if d.code == 'E-EXAMPLE' and 'trapped' in d.msg:
+                m = re.search(r'`(dvprobe\d+)\(\)', d.msg)
+                if m:
+                    trapped[m.group(1)] = d.msg.split(' — ', 1)[1] if ' — ' in d.msg else 'trap'
+        for name, o in names.items():
+            o.confirmed = trapped.get(name, False)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def cmd_prove(res, path, show_open=False, as_json=False):
+    if provemod.z3 is None:
+        print("proofs need the Z3 solver: `sudo apt install python3-z3` or `pip install z3-solver`", file=sys.stderr)
+        return 2
+    p = res.proof
+    confirm(res, path, p)
+    if as_json:
+        print(json.dumps({'claims': [dict(o.to_dict(), trivial=o.trivial, confirmed=o.confirmed) for o in p.obs],
+                          'loops': [{'fn': fn, 'line': s.line, 'status': st} for fn, s, st in p.loop_info],
+                          'empty_gives': [{'fn': fn, 'line': g.line, 'give': g.src} for fn, g in p.empty_gives],
+                          'partial': p.partial}, ensure_ascii=False, indent=1))
+        return 0
+    for o in p.obs:
+        if o.status != 'refuted':
+            continue
+        f = os.path.relpath(o.node.file)
+        head = f"{f}:{o.node.line}:{o.node.col}: COUNTER {KIND_WORD.get(o.kind, o.kind)}: {o.what} — fails for {o.fn}({o.model})"
+        if o.confirmed:
+            head += f"\n    confirmed — running it traps: {o.confirmed}"
+        elif o.confirmed is False:
+            head += "\n    not confirmed — running it does not trap (the input may overflow first, or this prover is wrong)"
+        print(head)
+        if o.kind == 'give':
+            print("    fix: the body breaks its own `give` for this input — fix the body, or add a `need` that rules the input out")
+        else:
+            print("    fix: if such an input cannot happen, say so with a `need`; otherwise handle it")
+    if show_open:
+        for o in p.obs:
+            if o.status in ('open', 'skipped'):
+                print(f"{os.path.relpath(o.node.file)}:{o.node.line}:{o.node.col}: OPEN {KIND_WORD.get(o.kind, o.kind)}: {o.what} (in `{o.fn}`)")
+    for fn, s, st in p.loop_info:
+        if st != 'ends':
+            print(f"{os.path.relpath(s.file)}:{s.line}:{s.col}: LOOP in `{fn}`: not shown to end"
+                  + (" (`while true`: ends only by `break`)" if 'while true' in st else
+                     " — no measure from the condition shrinks on every pass"))
+    for d in res.warns:
+        if d.code == 'W-EMPTY-GIVE':
+            print(d.text())
+    real = [o for o in p.obs if not o.trivial]
+    cnt = {k: sum(o.status == k for o in real) for k in ('proved', 'refuted', 'open', 'skipped')}
+    print(f"{cnt['proved']} of {len(real)} claims hold for every input; {cnt['refuted']} have a counterexample "
+          f"({sum(bool(o.confirmed) for o in real)} confirmed by running), {cnt['open']} are open"
+          + (f", {cnt['skipped']} not tried (time limit)" if cnt['skipped'] else '')
+          + f". Not counted: {sum(o.trivial for o in p.obs)} trivial ones (a literal divisor, constants).")
+    if not show_open and cnt['open']:
+        print("`dovod prove FILE --open` lists the open ones (true or not — the prover could not tell).")
+    print("What `holds for every input` means: whenever the function returns, the claim is true. Not covered:\n"
+          "Int overflow, Float, Map keys (`m[k]`), what a Text or List contains (only lengths are known),\n"
+          "and whether the contract says what you meant. Run-time checks stay on.")
+    return 0
 
 
 def main(argv=None):
@@ -709,12 +870,14 @@ def main(argv=None):
                     print(f"{n.ljust(10)} {doc}")
         print("\n`dovod spec NAME` prints a module's page; `dovod spec modules` — how to write one.")
         return 0
-    if cmd not in ('check', 'run', 'build', 'trust', 'card', 'weak') or not a:
+    if cmd not in ('check', 'run', 'build', 'trust', 'card', 'weak', 'prove') or not a:
         print(USAGE, file=sys.stderr)
         return 2
     as_json = '--json' in a
     if cmd != 'run':
         a = [x for x in a if x != '--json']
+    show_open = '--open' in a
+    a = [x for x in a if x != '--open'] if cmd == 'prove' else a
     path = a[0]
     if cmd == 'card':
         res = analyse(path, run_examples=False)
@@ -724,6 +887,13 @@ def main(argv=None):
         cmd_card(res.ck, path)
         return 0
     res = analyse(path)
+    if cmd in ('check', 'trust', 'prove'):
+        run_proofs(res)
+    if cmd == 'prove':
+        if not res.ok:
+            report(res, False)
+            return 1
+        return cmd_prove(res, path, show_open, as_json)
     if cmd == 'check':
         report(res, as_json)
         return 0 if res.ok else 1

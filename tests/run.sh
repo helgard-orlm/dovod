@@ -196,5 +196,24 @@ if command -v clang >/dev/null && command -v node >/dev/null && [ -d /usr/includ
   bin/dovod build tests/wasm/twice.dv --target wasm --export nope -o "$t/x.wasm" 2>&1 | grep -q "no function" || { echo "FAIL: wasm --export of a missing function"; fail=1; }
   rm -f "$t"/t.wasm "$t"/x.wasm "$t"/x.wasm.c; rmdir "$t"
 fi
+if python3 -c 'import z3' 2>/dev/null; then  # proofs beyond examples (Z3 present)
+  out=$(bin/dovod prove tests/prove/proofs.dv 2>&1)
+  [ "$(echo "$out" | grep -c "^    confirmed — running it traps")" = 6 ] || { echo "FAIL: prove: six confirmed counterexamples"; fail=1; }
+  for fn in bad_clamp first per upto never after_never; do
+    echo "$out" | grep -q "fails for $fn(" || { echo "FAIL: prove: no counterexample for $fn"; fail=1; }
+  done
+  for fn in clamp first_safe sum_to find_sorted middle is_pos; do
+    echo "$out" | grep -q "fails for $fn(" && { echo "FAIL: prove: $fn should be proved"; fail=1; }
+  done
+  echo "$out" | grep -q "LOOP in \`steps\`" || { echo "FAIL: prove: Collatz loop must stay unproved"; fail=1; }
+  echo "$out" | grep -q "LOOP in \`find_sorted\`\|LOOP in \`sum_to\`" && { echo "FAIL: prove: binary search / sum loop should end"; fail=1; }
+  echo "$out" | grep -q "W-EMPTY-GIVE.*is_pos" || { echo "FAIL: prove: empty give"; fail=1; }
+  echo "$out" | grep -q "^11 of 17 claims hold" || { echo "FAIL: prove: totals changed ($(echo "$out" | grep 'claims hold'))"; fail=1; }
+  bin/dovod check tests/prove/proofs.dv 2>&1 | grep -q "^proofs: 11 of 17 claims" || { echo "FAIL: check: proof line"; fail=1; }
+  bin/dovod trust tests/prove/proofs.dv | grep -qE "^  find_sorted +self-checked .* 5/5 " || { echo "FAIL: trust: proof column"; fail=1; }
+  DOVOD_PROOFS=0 bin/dovod check tests/prove/proofs.dv 2>&1 | grep -q "^proofs:" && { echo "FAIL: DOVOD_PROOFS=0"; fail=1; }
+else
+  echo "note: python3-z3 not installed — proofs not tested"
+fi
 [ $fail = 0 ] && echo "all tests passed"
 exit $fail

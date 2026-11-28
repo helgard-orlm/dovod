@@ -77,6 +77,7 @@ class CGen:
         self.fn = None
         self.mut_on = False      # generating the body of a function whose examples can judge mutants
         self.bmuts = []          # body mutants: {'fn', 'line', 'col', 'what'}; id = index + 1
+        self.probe = None        # a set of function names: run only their examples, no strength phase
         for t in ALWAYS:
             self.reg(t)
         for fs in ck.records.values():
@@ -899,15 +900,15 @@ class CGen:
         main = []
         if self.mode == 'test':
             for f in ck.fns.values():
-                if not f.uses and f.name != 'main':
+                if not f.uses and f.name != 'main' and (self.probe is None or f.name in self.probe):
                     for e in f.node.exs:
                         self.exs.append((f.name, e))
             for i, (_, e) in enumerate(self.exs):
                 self.gen_ex(i, e, bodies)
-            E, F, M = len(self.exs), len(ck.fns), len(self.bmuts)
+            E, F, M = len(self.exs), len(ck.fns), (len(self.bmuts) if self.probe is None else 0)
             main.append(f"static bool (*dv_ex_tab[{E + 1}])(void) = {{" + ', '.join(f"EX_{i}" for i in range(E)) + (", " if E else "") + "0};")
             main.append(f"static const int dv_ex_fn[{E + 1}] = {{" + ', '.join(str(self.fn_id[fn]) for fn, _ in self.exs) + (", " if E else "") + "0};")
-            main.append(f"static const int dv_bm_fn[{M + 2}] = {{0, " + ', '.join(str(self.fn_id[m['fn']]) for m in self.bmuts) + (", " if M else "") + "0};")
+            main.append(f"static const int dv_bm_fn[{M + 2}] = {{0, " + ', '.join(str(self.fn_id[m['fn']]) for m in self.bmuts[:M]) + (", " if M else "") + "0};")
             main.append(f"static unsigned char dv_touch[{E + 1}][{F + 1}], dv_exok[{E + 1}]; static long long dv_exsteps[{E + 1}];")
             main.append("static bool dv_try(int i) { volatile bool passed = false; if (setjmp(dv_jmp) == 0) passed = dv_ex_tab[i](); return passed; }")
             main.append("int main(void) { dv_test_mode = 1;")
