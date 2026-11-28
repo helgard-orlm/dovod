@@ -76,6 +76,11 @@ class Prover:
         self.fn = None
         self.loop_info = []          # per pure function: list of (node, status)
         self.empty_gives = []        # gives that hold whatever the body does
+        self.collect = []            # while a small helper is looked into: its (path, value) at each `return`
+        self.inline_stack = []
+        self.force_quiet = False     # a hypothetical evaluation: add no facts
+        self.inline_ok = {}
+        self.inline_memo = {}
 
     # ---------- fresh values
     def fresh(self, ty, hint='u', inp=False):
@@ -129,7 +134,7 @@ class Prover:
         all (from a call that fails on constants) can never leak into an unrelated claim."""
         while len(self.fact_vars) < len(self.facts):
             i = len(self.fact_vars)
-            vs = frozenset(str(d) for d in _free_consts(self.facts[i]))
+            vs = _free_names(self.facts[i])
             self.fact_vars.append(vs)
             for v in vs:
                 self.by_var.setdefault(v, []).append(i)
@@ -149,7 +154,7 @@ class Prover:
         s.set('timeout', TIMEOUT_MS)
         names = set()
         for c in list(conds) + [goal]:
-            names |= {str(d) for d in _free_consts(c)}
+            names |= _free_names(c)
         s.add(*self.relevant(names, len(self.facts) if nfacts is None else nfacts))
         s.add(*conds)
         s.add(z3.Not(goal))
@@ -290,6 +295,9 @@ class Prover:
             return 'none'
         if s.kind == 'rec':
             return s.ty + '(' + ', '.join(f"{k}: {self.show_sym(m, v)}" for k, v in s.fields.items()) + ')'
+        if s.kind == 'enum' and s.tag is not None and s.ty in self.ck.enums:
+            vname, fields = self.ck.enums[s.ty][m.eval(s.tag, model_completion=True).as_long()]
+            return vname + ('(…)' if fields else '')
         return '…'
 
     # ---------- driver
@@ -392,6 +400,10 @@ class Prover:
         if k in ('While', 'ForRange', 'ForIn'):
             return self.loop(s, env, path)
         if k == 'Return':
+            if self.collect:                       # inside a helper being looked into: remember the value
+                if s.e is not None:
+                    self.collect[-1].append((list(path.conds), self.expr(s.e, env, path)))
+                return env, Path(path.conds, False)
             if s.e is not None:
                 v = self.expr(s.e, env, path)
                 f = self.cur_fn
@@ -408,7 +420,7 @@ class Prover:
         if k == 'ExprStmt':
             e = s.e
             if e.k == 'Call' and e.name == 'trap':
-                if self.pure:
+                if self.pure and not self.collect:
                     msg = e.args[0].v if e.args and e.args[0].k == 'Str' else '…'
                     self.need_ob(path, z3.BoolVal(False), 'trap', e, f"`trap(\"{msg}\")` cannot be reached")
                 return env, Path(path.conds, False)
@@ -591,7 +603,7 @@ class Prover:
             goals = [(c, c[1](e)) for c in alive]
             names = set()
             for x in list(p.conds) + [g for _, g in goals if g is not None]:
-                names |= {str(d) for d in _free_consts(x)}
+                names |= _free_names(x)
             s = z3.Solver()
             s.set('timeout', TIMEOUT_MS)
             s.add(*self.relevant(names, len(self.facts)))
@@ -889,6 +901,48 @@ class Prover:
             return z3.And(a.tag == b.tag, self.unknown_bool())
         return self.unknown_bool()
 
+    def inlinable(self, g):
+        if g.name not in self.inline_ok:
+            n = g.node
+            size = None if (g.uses or n.extern or g.name == 'main') else _loop_free(n.body)
+            self.inline_ok[g.name] = size is not None and size <= INLINE_MAX
+        return self.inline_ok[g.name]
+
+    def inline(self, g, args, path, quiet):
+        """Look into a small pure helper without loops: its result is the value its body computes
+        (an if-then-else over its returns), not just "some value that satisfies its give".
+        The helper's own claims are proved when the helper itself is proved; here they are dropped."""
+        if g.name in self.inline_stack or len(self.inline_stack) >= 3:
+            return None
+        key = (g.name, tuple(id(a) for a in args))
+        hit = self.inline_memo.get(key)
+        if hit is not None:            # the same helper on the very same values: the same result
+            return hit[0]
+        env = {pn: a for (pn, _), a in zip(g.params, args)}
+        p = path
+        for nd in g.node.needs:                     # checked at run time on entry: holds inside
+            p = p.plus(self.cond(nd, env, p, quiet=True))
+        mark = (len(self.obs), len(self.loop_info))
+        saved = (self.cur_fn, self.pure, self.force_quiet)
+        self.inline_stack.append(g.name)
+        self.collect.append([])
+        self.cur_fn, self.pure, self.force_quiet = g, True, quiet or self.force_quiet
+        try:
+            self.block(g.node.body, env, p, loop=None)
+        finally:
+            rets = self.collect.pop()
+            self.inline_stack.pop()
+            self.cur_fn, self.pure, self.force_quiet = saved
+            del self.obs[mark[0]:]
+            del self.loop_info[mark[1]:]
+        if not rets:
+            return None
+        base = len(path.conds)
+        vals = [(z3.And(*c[base:]) if len(c) > base else z3.BoolVal(True), v) for c, v in rets]
+        out = self.join_vals(vals)
+        self.inline_memo[key] = (out, args)       # args kept alive: their ids stay unique
+        return out
+
     def call(self, e, env, path, quiet):
         name = e.name
         ty = getattr(e, 'ty', None)
@@ -950,6 +1004,7 @@ class Prover:
         g = self.ck.fns.get(name)
         if g is not None and not getattr(e, 'builtin', False):
             # a user function: its `need` must hold here; then its `give` is known about the result
+            quiet = quiet or self.force_quiet
             cenv = {pn: a for (pn, _), a in zip(g.params, args)}
             here = z3.And(*path.conds) if path.conds else z3.BoolVal(True)
             for nd in g.node.needs:
@@ -959,6 +1014,10 @@ class Prover:
                     self.facts.append(z3.Implies(here, c))   # past the call, the need held (checked at run time)
             if g.ret == 'Void':
                 return Sym('opaque', 'Void')
+            if self.inlinable(g):
+                v = self.inline(g, args, path, quiet)
+                if v is not None:
+                    return v
             r = self.fresh(g.ret, name + '()')
             if not quiet:
                 cenv['out'] = r
@@ -970,6 +1029,28 @@ class Prover:
 
 
 # ---------- helpers
+INLINE_MAX = 40     # statements: a helper this small, with no loop, is looked into instead of being a black box
+
+
+def _loop_free(stmts):
+    n = 0
+    for s in stmts:
+        n += 1
+        if s.k in ('While', 'ForRange', 'ForIn'):
+            return None
+        subs = []
+        if s.k == 'If':
+            subs = [s.then, s.els or []]
+        elif s.k == 'Match':
+            subs = [b for _, b in s.arms]
+        for b in subs:
+            m = _loop_free(b)
+            if m is None:
+                return None
+            n += m
+    return n
+
+
 def _tdiv(a, b):
     """Truncating division (C), from Z3's Euclidean one."""
     q = a / b
@@ -980,18 +1061,43 @@ def _tmod(a, b):
     return a - b * _tdiv(a, b)
 
 
-def _free_consts(e):
-    out, seen, stack = [], set(), [e]
-    while stack:
+_FV = {}          # z3 term id -> the names of the unknowns in it (terms are shared a lot)
+_FV_KEEP = []     # keep the terms alive so their ids are not reused
+
+
+def _free_names(e):
+    """The names of the unknowns in a term, remembered per sub-term: formulas built by looking into
+    helpers share their parts, and walking them again and again was the slow part."""
+    i = e.get_id()
+    r = _FV.get(i)
+    if r is not None:
+        return r
+    order, stack = [], [e]
+    while stack:                                   # iterative post-order, no deep recursion
         x = stack.pop()
-        if x.get_id() in seen:
+        xi = x.get_id()
+        if xi in _FV:
             continue
-        seen.add(x.get_id())
         if z3.is_const(x) and x.decl().kind() == z3.Z3_OP_UNINTERPRETED:
-            out.append(x)
-        else:
-            stack.extend(x.children())
-    return out
+            _FV[xi] = frozenset([str(x)])
+            _FV_KEEP.append(x)
+            continue
+        kids = x.children()
+        todo = [k for k in kids if k.get_id() not in _FV]
+        if todo:
+            stack.append(x)
+            stack.extend(todo)
+            continue
+        acc = frozenset()
+        for k in kids:
+            acc = acc | _FV[k.get_id()]
+        _FV[xi] = acc
+        _FV_KEEP.append(x)
+    return _FV[i]
+
+
+def _free_consts(e):
+    return list(_free_names(e))
 
 
 def _mutated(stmts, acc):

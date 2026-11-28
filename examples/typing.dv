@@ -347,6 +347,7 @@ fn blank() -> Model
 // a new run of a lesson: fresh random lines, counters at zero
 fn begin(m: Model, lang: Int, lesson: Int, now: Int) -> Model
   give out.finish < 0 and out.start < 0 and out.line >= 0 and out.line < len(out.lines)
+  give out.lesson >= 0 and out.lesson < len(lessons(out.lang))
   need lang >= 0 and lang <= 1 and now >= 0
   ex begin(blank(), 1, 2, 7) == blank() with { lang: 1, lesson: 2, lines: make_lines(ru_lessons()[2], 7, lines_per_run), run: 1 }
   ex begin(blank() with { run: 4, typed: "x", keys: 3, errors: 1, start: 5, finish: 9, line: 2 }, 0, 99, 0).lesson == 7
@@ -1194,6 +1195,7 @@ fn lang_label(lang: Int, me: Int, name: Text) -> Text
 }
 
 fn view(m: Model, now: Int) -> UiNode
+  need m.lesson >= 0 and m.lesson < len(lessons(m.lang))
   need m.finish >= 0 or (m.line >= 0 and m.line < len(m.lines))
   need m.start < 0 or (m.errors >= 0 and m.keys >= m.errors)
   need m.start < 0 or m.finish < 0 or m.finish >= m.start

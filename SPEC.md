@@ -136,7 +136,11 @@ each `give` on every `return`, each callee's `need` at every call, no index/`byt
 no division by zero, no `pop` on an empty list, `from_byte` in 0..255, every `trap(...)` in a pure function
 unreachable, and every `while` loop of a pure function ends (a measure from its condition shrinks on each
 pass). Loop invariants of simple shapes (`i >= 0`, "only grows", `i <= n`, two counters that step together)
-are found by themselves. Each claim ends up **proved**, **counterexample** (an input that breaks it —
+are found by themselves, and so is how a `for` loop's counter moves a length (`out.push` per pass ->
+`len(out) == n`). A small pure helper without loops (up to 40 statements) is looked into: its result is what
+its body computes, so `need has_knob(p)` — where `has_knob` is a `match` that returns true or false — tells
+the prover which variants can arrive, and a `trap` in the arms it rules out is proved unreachable. Write such a
+helper (with its examples) when a `need` has to say "only these variants". Each claim ends up **proved**, **counterexample** (an input that breaks it —
 `dovod prove` runs that input and says "confirmed" when the run really traps) or **open** (true or not, the
 prover could not tell). Counterexamples are mostly a missing `need`: say which inputs a function accepts.
 `W-GIVE-FAILS` — the body can break its own `give`; `W-EMPTY-GIVE` — a `give` that holds whatever the body

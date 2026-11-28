@@ -208,3 +208,56 @@ fn after_last(xs: List[Int], idx: Int, ev: Tick) -> Int
     Beat, Named => { return 0 }
   }
 }
+
+enum Piece {
+  Peg(x: Int)
+  Wheel(r: Int)
+  Gear(teeth: Int)
+}
+
+// a small helper without loops is looked into: `need turns(p)` rules the Peg out
+fn turns(p: Piece) -> Bool
+  ex turns(Peg(x: 1)) == false
+  ex turns(Wheel(r: 2)) == true
+  ex turns(Gear(teeth: 3)) == true
+{
+  match p {
+    Peg => { return false }
+    Wheel, Gear => { return true }
+  }
+}
+
+fn size(p: Piece) -> Int
+  need turns(p)
+  ex size(Wheel(r: 2)) == 2
+  ex size(Gear(teeth: 3)) == 3
+{
+  match p {
+    Wheel(r) => { return r }
+    Gear(teeth) => { return teeth }
+    Peg => { trap("a peg does not turn") }
+  }
+}
+
+// soundness: a helper that lets the Peg through proves nothing — the trap stays a counterexample
+fn any_piece(p: Piece) -> Bool
+  ex any_piece(Peg(x: 1)) == true
+  ex any_piece(Gear(teeth: 3)) == true
+{
+  match p {
+    Peg, Wheel => { return true }
+    Gear => { return true }
+  }
+}
+
+fn size2(p: Piece) -> Int
+  need any_piece(p)
+  ex size2(Wheel(r: 2)) == 2
+  ex size2(Gear(teeth: 3)) == 3
+{
+  match p {
+    Wheel(r) => { return r }
+    Gear(teeth) => { return teeth }
+    Peg => { trap("a peg does not turn") }
+  }
+}
