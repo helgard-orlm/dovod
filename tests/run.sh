@@ -202,14 +202,16 @@ if python3 -c 'import z3' 2>/dev/null; then  # proofs beyond examples (Z3 presen
   for fn in bad_clamp first per upto never after_never; do
     echo "$out" | grep -q "fails for $fn(" || { echo "FAIL: prove: no counterexample for $fn"; fail=1; }
   done
-  for fn in clamp first_safe sum_to find_sorted middle is_pos; do
+  for fn in clamp first_safe sum_to find_sorted middle is_pos ones not_ones after_last; do
     echo "$out" | grep -q "fails for $fn(" && { echo "FAIL: prove: $fn should be proved"; fail=1; }
   done
   echo "$out" | grep -q "LOOP in \`steps\`" || { echo "FAIL: prove: Collatz loop must stay unproved"; fail=1; }
   echo "$out" | grep -q "LOOP in \`find_sorted\`\|LOOP in \`sum_to\`" && { echo "FAIL: prove: binary search / sum loop should end"; fail=1; }
   echo "$out" | grep -q "W-EMPTY-GIVE.*is_pos" || { echo "FAIL: prove: empty give"; fail=1; }
-  echo "$out" | grep -q "^11 of 17 claims hold" || { echo "FAIL: prove: totals changed ($(echo "$out" | grep 'claims hold'))"; fail=1; }
-  bin/dovod check tests/prove/proofs.dv 2>&1 | grep -q "^proofs: 11 of 17 claims" || { echo "FAIL: check: proof line"; fail=1; }
+  bin/dovod prove tests/prove/proofs.dv --open | grep -q "OPEN give: .give len(out) == n. on this .return. (in .not_ones.)" || { echo "FAIL: prove: a false give hidden by a loop must stay open"; fail=1; }
+  bin/dovod prove tests/prove/proofs.dv --open | grep -q "in .ones.)\|in .after_last.)" && { echo "FAIL: prove: for-counter / variant need not proved"; fail=1; }
+  echo "$out" | grep -q "^13 of 20 claims hold" || { echo "FAIL: prove: totals changed ($(echo "$out" | grep 'claims hold'))"; fail=1; }
+  bin/dovod check tests/prove/proofs.dv 2>&1 | grep -q "^proofs: 13 of 20 claims" || { echo "FAIL: check: proof line"; fail=1; }
   bin/dovod trust tests/prove/proofs.dv | grep -qE "^  find_sorted +self-checked .* 5/5 " || { echo "FAIL: trust: proof column"; fail=1; }
   DOVOD_PROOFS=0 bin/dovod check tests/prove/proofs.dv 2>&1 | grep -q "^proofs:" && { echo "FAIL: DOVOD_PROOFS=0"; fail=1; }
 else

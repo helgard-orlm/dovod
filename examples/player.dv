@@ -400,6 +400,7 @@ fn on_key(p: Player, key: Text, pos: Int, dur: Int, now: Int) -> Step
 }
 
 fn on_event(p: Player, ev: VideoEv, pos: Int, dur: Int, now: Int) -> Step
+  need ev != VideoEnded or p.idx >= -1
   ex on_event(playing(), VideoTick, 0, 0, 0).cmds == []
   ex on_event(playing(), VideoKey(name: "SPACE"), 0, 0, 0).cmds == [Pause(on: true)]
   ex on_event(playing(), VideoClick, 0, 0, 0).cmds == [Pause(on: true)]
@@ -555,6 +556,7 @@ fn playlist_box(p: Player) -> UiNode
 
 // the whole panel: what is on screen is a pure function of the player's state
 fn view(p: Player, pos: Int, dur: Int, now: Int) -> UiNode
+  need p.rate > 0
   ex view(playing(), 65000, 600000, 0) == UiCol(kids: [
       UiHtml(html: theme),
       UiRow(kids: [UiButton(id: "prev", arg: 0, label: "⏮"),
@@ -689,6 +691,7 @@ fn new_player_like(p: Player, files: List[Text]) -> Player
 }
 
 fn status(p: Player, pos: Int, dur: Int, now: Int) -> Text
+  need p.rate > 0
   ex status(new_player([]), 0, 0, 0) == "Перетащите видео в окно или нажмите O · F1 — клавиши"
   ex status(with_note(new_player([]), "Ошибка: x", now: 0), 0, 0, 1) == "Ошибка: x   ·   Перетащите видео в окно или нажмите O · F1 — клавиши"
   ex status(playing(), 65000, 600000, 0) == "Играет   1:05 / 10:00   Громкость 100%   Файл 1/2"

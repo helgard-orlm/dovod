@@ -288,6 +288,7 @@ fn pick(s: Int, n: Int, prev: Int) -> Int
 }
 
 fn make_lines(l: Lesson, seed: Int, count: Int) -> List[Text]
+  give len(out) == count
   need count >= 0 and len(l.pool) > 0 and seed >= 0
   ex make_lines(Lesson(title: "", keys: "", pool: ["ab", "cd"], whole: true), 0, 3) == ["ab", "cd", "ab"]
   ex make_lines(Lesson(title: "", keys: "", pool: ["aaaaaaaaaa", "bbbbbbbbbb"], whole: false), 0, 2) ==
@@ -345,6 +346,7 @@ fn blank() -> Model
 
 // a new run of a lesson: fresh random lines, counters at zero
 fn begin(m: Model, lang: Int, lesson: Int, now: Int) -> Model
+  give out.finish < 0 and out.start < 0 and out.line >= 0 and out.line < len(out.lines)
   need lang >= 0 and lang <= 1 and now >= 0
   ex begin(blank(), 1, 2, 7) == blank() with { lang: 1, lesson: 2, lines: make_lines(ru_lessons()[2], 7, lines_per_run), run: 1 }
   ex begin(blank() with { run: 4, typed: "x", keys: 3, errors: 1, start: 5, finish: 9, line: 2 }, 0, 99, 0).lesson == 7
@@ -401,6 +403,7 @@ fn added_errors(target: List[Text], old: List[Text], typed: List[Text]) -> Int
 
 // characters typed right so far in this run
 fn done_chars(m: Model) -> Int
+  need m.finish >= 0 or (m.line >= 0 and m.line < len(m.lines))
   ex done_chars(blank() with { lines: ["ab", "cde"], line: 1, typed: "cx" }) == 3
   ex done_chars(blank() with { lines: ["ab", "cde"], line: 0, typed: "a" }) == 1
   ex done_chars(blank() with { lines: ["ab", "cde"], line: 1, finish: 9 }) == 5
@@ -517,7 +520,8 @@ fn parse_records(t: Text) -> List[Best]
 
 // the field changed: count the new characters, move to the next line when this one is typed exactly
 fn on_type(m: Model, value: Text, now: Int) -> Model
-  need m.finish < 0 and m.line < len(m.lines)
+  need m.finish < 0 and m.line >= 0 and m.line < len(m.lines)
+  give out.line >= 0 and out.line < len(out.lines)
   ex on_type(blank() with { lines: ["ab", "cd"] }, "a", 100) == blank() with { lines: ["ab", "cd"], typed: "a", keys: 1, start: 100 }
   ex on_type(blank() with { lines: ["ab", "cd"], typed: "a", keys: 1, start: 100 }, "ax", 200) ==
      blank() with { lines: ["ab", "cd"], typed: "ax", keys: 2, errors: 1, start: 100 }
@@ -592,6 +596,7 @@ fn update(m: Model, ev: UiEv, now: Int) -> Model
   ex update(blank() with { lines: ["ab"], run: 1, finish: 3 }, UiChange(id: "type", arg: 1000, value: "a"), 5) ==
      blank() with { lines: ["ab"], run: 1, finish: 3 }
   ex update(blank(), UiChange(id: "other", arg: 0, value: "a"), 5) == blank()
+  ex update(blank(), UiChange(id: "type", arg: 0, value: "a"), 5) == blank()
 {
   match ev {
     UiTick => { return m }
@@ -620,7 +625,7 @@ fn update(m: Model, ev: UiEv, now: Int) -> Model
         }
         "hint" => { return m with { hint: value == "true" } }
         "type" => {
-          if m.finish >= 0 or arg != field_key(m) {
+          if m.finish >= 0 or arg != field_key(m) or m.line < 0 or m.line >= len(m.lines) {
             return m
           }
           return on_type(m, value, now)
@@ -634,6 +639,7 @@ fn update(m: Model, ev: UiEv, now: Int) -> Model
 // ---------------------------------------------------------------- the keyboard
 
 fn key_rows(lang: Int, shift: Bool) -> List[Text]
+  give len(out) == 4
   ex key_rows(0, false)[2] == "asdfghjkl;'"
   ex key_rows(0, true)[3] == "ZXCVBNM<>?"
   ex key_rows(1, false)[1] == "йцукенгшщзхъ\\"
@@ -653,6 +659,9 @@ fn key_rows(lang: Int, shift: Bool) -> List[Text]
 
 // where a character is on the keyboard; row 4 is the space bar
 fn key_at(lang: Int, ch: Text) -> Opt[KeyPos]
+  give or_else(out, KeyPos(row: 0, col: 0, shift: false)).row >= 0
+  give or_else(out, KeyPos(row: 0, col: 0, shift: false)).row <= 4
+  give or_else(out, KeyPos(row: 0, col: 0, shift: false)).col >= 0
   ex key_at(0, "f") == some(KeyPos(row: 2, col: 3, shift: false))
   ex key_at(0, "F") == some(KeyPos(row: 2, col: 3, shift: true))
   ex key_at(1, "а") == some(KeyPos(row: 2, col: 3, shift: false))
@@ -826,6 +835,9 @@ fn at_key(at: Opt[KeyPos], row: Int, col: Int) -> Bool
 
 // which Shift to light: 0 none, 1 left, 2 right
 fn shift_side(at: Opt[KeyPos]) -> Int
+  need not or_else(at, KeyPos(row: 0, col: 0, shift: false)).shift or or_else(at, KeyPos(row: 0, col: 0, shift: false)).row >= 0
+  need not or_else(at, KeyPos(row: 0, col: 0, shift: false)).shift or or_else(at, KeyPos(row: 0, col: 0, shift: false)).row <= 4
+  need not or_else(at, KeyPos(row: 0, col: 0, shift: false)).shift or or_else(at, KeyPos(row: 0, col: 0, shift: false)).col >= 0
   ex shift_side(some(KeyPos(row: 2, col: 3, shift: true))) == 2
   ex shift_side(some(KeyPos(row: 2, col: 6, shift: true))) == 1
   ex shift_side(some(KeyPos(row: 2, col: 6, shift: false))) == 0
@@ -910,6 +922,7 @@ fn keyboard_html(lang: Int, want: Text, fix: Bool) -> Text
 
 // what to press next: the next character, or "" when the line has a mistake to erase first (then fix = true)
 fn want_next(m: Model) -> Text
+  need m.finish >= 0 or (m.line >= 0 and m.line < len(m.lines))
   ex want_next(blank() with { lines: ["abc"], typed: "ab" }) == "c"
   ex want_next(blank() with { lines: ["abc"], typed: "" }) == "a"
   ex want_next(blank() with { lines: ["abc"], typed: "ax" }) == ""
@@ -930,6 +943,7 @@ fn want_next(m: Model) -> Text
 }
 
 fn has_mistake(m: Model) -> Bool
+  need m.finish >= 0 or (m.line >= 0 and m.line < len(m.lines))
   ex has_mistake(blank() with { lines: ["abc"], typed: "ax" }) == true
   ex has_mistake(blank() with { lines: ["abc"], typed: "ab" }) == false
   ex has_mistake(blank() with { lines: ["abc"], typed: "abcd" }) == true
@@ -1121,6 +1135,9 @@ fn text_html(m: Model) -> Text
 
 // speed etc.; while typing, time is counted in whole seconds so the screen changes at most once a second
 fn stats_text(m: Model, now: Int) -> Text
+  need m.start < 0 or (m.errors >= 0 and m.keys >= m.errors)
+  need m.start < 0 or m.finish < 0 or m.finish >= m.start
+  need m.start < 0 or m.finish >= 0 or (m.line >= 0 and m.line < len(m.lines))
   ex stats_text(blank() with { lines: ["ab"] }, 5000) == "Время пойдёт с первой нажатой клавиши."
   ex stats_text(blank() with { lines: ["abcdefghij"], typed: "abcdx", keys: 6, errors: 1, start: 1000 }, 3999) ==
      "Скорость: 120 зн/мин (24 сл/мин) · Точность: 83% · Ошибок: 1 · Время: 0:02"
@@ -1177,6 +1194,9 @@ fn lang_label(lang: Int, me: Int, name: Text) -> Text
 }
 
 fn view(m: Model, now: Int) -> UiNode
+  need m.finish >= 0 or (m.line >= 0 and m.line < len(m.lines))
+  need m.start < 0 or (m.errors >= 0 and m.keys >= m.errors)
+  need m.start < 0 or m.finish < 0 or m.finish >= m.start
   ex view(blank() with { lines: ["ab"], run: 1 }, 0) == UiCol(kids: [
        UiHeading(text: "Клавиатурный тренажёр"),
        UiRow(kids: [UiButton(id: "lang", arg: 0, label: "● English"), UiButton(id: "lang", arg: 1, label: "Русский"),

@@ -34,6 +34,7 @@ fn dup_all(xs: List[Text]) -> List[Text]
 }
 
 fn lazy(xs: List[Text], i: Int) -> Bool
+  need i >= 0
   ex lazy(["ab", "cd"], 1) == true
   ex lazy(["ab", "cd"], 7) == false
   ex lazy(["ab", "cd"], 0) == false

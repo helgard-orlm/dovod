@@ -536,7 +536,14 @@ class Prover:
         _mutated(s.body, changed)
         changed = {n for n in changed if n in env}
         cands = self.inv_candidates(s, env, changed)
-        cands = [c for c in cands if self.holds(path, c[1](env))]
+        a0 = b0 = None
+        if s.k == 'ForRange':
+            a0 = self.expr(s.a, env, path, quiet=True)
+            b0 = self.expr(s.b, env, path, quiet=True)
+        entry = dict(env)
+        if a0 is not None and a0.kind == 'int':
+            entry[s.name] = a0          # at the first check of a `for i in a..b`, i is a
+        cands = [c for c in cands if self.holds(path, c[1](entry))]
         for _ in range(8):
             mark = (len(self.obs), len(self.loop_info))
             h, inner, info, ends = self.loop_pass(s, env, path, changed, cands)
@@ -557,9 +564,12 @@ class Prover:
         out = dict(env)
         for n in changed:
             out[n] = self.fresh(out[n].ty, n + '@after')
+        at_end = dict(out)
+        if a0 is not None and a0.kind == 'int' and b0.kind == 'int':
+            at_end[s.name] = Sym('int', 'Int', z=z3.If(a0.z >= b0.z, a0.z, b0.z))   # i after the last pass
         if not info['exits']:
             for _, f in cands:
-                c = f(out)
+                c = f(at_end)
                 if c is not None:
                     after = after.plus(c)
             if s.k == 'While':
@@ -608,12 +618,8 @@ class Prover:
         for n in changed:
             h[n] = self.fresh(h[n].ty, n + '@loop')
         inner = path
-        for _, f in cands:
-            c = f(h)
-            if c is not None:
-                inner = inner.plus(c)
         info = {'exits': [], 'conts': []}
-        if s.k == 'ForRange':
+        if s.k == 'ForRange':            # the counter first: invariants may speak about it
             a = self.expr(s.a, env, path)
             b = self.expr(s.b, env, path)
             i = self.fresh('Int', s.name + '@i')
@@ -626,11 +632,18 @@ class Prover:
             h[s.name] = self.fresh(et, s.name + '@x')
             if col.kind == 'coll':
                 inner = inner.plus(col.z > 0)
-        else:
+        for _, f in cands:
+            c = f(h)
+            if c is not None:
+                inner = inner.plus(c)
+        if s.k == 'While':
             inner = inner.plus(self.cond(s.cond, h, inner))
         end_env, end_path = self.block(s.body, dict(h), inner, info)
         ends = [(end_env, end_path)] + [x for x in info['conts']]
         ends = [(e, p) for e, p in ends if p.alive]
+        if s.k == 'ForRange':          # the next check of the loop sees i + 1
+            nxt = Sym('int', 'Int', z=h[s.name].z + 1)
+            ends = [(dict(e, **{s.name: nxt}), p) for e, p in ends]
         return h, inner, info, ends
 
     def inv_candidates(self, s, env, changed):
@@ -661,6 +674,15 @@ class Prover:
             if a < b:
                 a0, b0 = env[a].z, env[b].z
                 mk(f"{a}, {b} step together", lambda st, va=va, vb=vb, a0=a0, b0=b0: va(st) - a0 == vb(st) - b0)
+        # a `for i in a..b` loop: what changes by one per pass (`out.push(x)` -> len(out) - len0 == i - a)
+        if s.k == 'ForRange':
+            av = self.expr(s.a, env, Path([]), quiet=True)
+            if av.kind == 'int':
+                for n in ints:
+                    v0, v = env[n].z, val(n)
+                    mk(f"{n} steps with {s.name}", lambda st, v=v, v0=v0, a=av.z: v(st) - v0 == st[s.name].z - a)
+                    mk(f"{n} grows at most with {s.name}", lambda st, v=v, v0=v0, a=av.z: v(st) - v0 <= st[s.name].z - a)
+                    mk(f"{n} grows at least with {s.name}", lambda st, v=v, v0=v0, a=av.z: v(st) - v0 >= st[s.name].z - a)
         # bounds from the loop condition, weakened to hold at the last check too (`i < n` -> `i <= n`)
         if s.k == 'While':
             for c in _conjuncts(s.cond):
@@ -860,6 +882,10 @@ class Prover:
         if a.kind == 'enum':
             if a.variant and b.variant and not a.fields and not b.fields:
                 return z3.BoolVal(a.variant == b.variant)
+            # a variant without fields has exactly one value: equal to it <=> the same variant
+            for x in (a, b):
+                if x.variant and not self.ck.variants[x.variant][2]:
+                    return a.tag == b.tag
             return z3.And(a.tag == b.tag, self.unknown_bool())
         return self.unknown_bool()
 
