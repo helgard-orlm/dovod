@@ -26,7 +26,7 @@ ROOT = os.path.dirname(HERE)
 DOVOD = os.path.join(ROOT, 'bin', 'dovod')
 MODEL = os.environ.get('EXAM_MODEL', 'claude-haiku-5-5')
 BACKEND = os.environ.get('EXAM_BACKEND', 'claude')          # claude (claude -p) | openai (llama-server etc.)
-URL = os.environ.get('EXAM_URL', 'http://192.168.1.104:8081/v1/chat/completions')
+URL = os.environ.get('EXAM_URL', 'http://localhost:8081/v1/chat/completions')   # any OpenAI-API server
 MAX_TOKENS = int(os.environ.get('EXAM_MAX_TOKENS', '6000'))
 
 

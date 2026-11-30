@@ -350,6 +350,37 @@ def summary(res):
             + (f", strength {kl}/{mt}" if mt else ''))
 
 
+def callers_of(ck):
+    """name -> set of the program's own functions that call it (itself not counted); None if nothing was checked"""
+    if ck is None:
+        return None
+    own = {n for n, f in ck.fns.items() if not (f.node.module and not ck.modules[f.node.module]['root'])}
+    out = {n: set() for n in own}
+    for n in own:
+        for c in ck.fns[n].calls:
+            if c in out and c != n:
+                out[c].add(n)
+    return out
+
+
+def unused_hints(before, after, plan):
+    """Leftovers of a rename and helpers nobody uses: called before, called by nothing now; or added and not called."""
+    b, a = callers_of(before.ck), callers_of(after.ck)
+    if a is None:
+        return []
+    added = {p.split(':')[0].split()[-1] for p in plan if p.endswith(': added') and p.startswith('fn ')}
+    out = []
+    for n in sorted(a):
+        if n == 'main' or a[n]:
+            continue
+        if b is not None and b.get(n):
+            out.append(f"`{n}` was called by {', '.join(sorted(b[n]))}; now nothing calls it (only its own examples run it)"
+                       f" — if it was renamed or replaced, remove it: `--drop {n}`")
+        elif n in added:
+            out.append(f"`{n}` is new and nothing calls it — is a call missing?")
+    return out
+
+
 def owner_of(items, d):
     for it in items:
         if it.k == 'Fn' and it.file == d.file and it.line <= d.line <= it.end_line:
@@ -444,12 +475,13 @@ def cmd_replace(path, new_path, base=None, dry=False, allow_errors=False, drops=
     groups = {}
     for d in after.diags:
         groups.setdefault(owner_of(new_items, d), []).append(d)
+    hints = unused_hints(before, after, plan)
 
     if as_json:
         print(json.dumps({'written': write, 'dry': dry, 'ok': ok, 'sha': (new_sha if write else cur)[:16],
                           'plan': plan, 'before': summary(before), 'after': summary(after),
                           'errors': [dict(d.to_dict(), function=owner_of(new_items, d)) for d in after.diags],
-                          'new_warnings': [d.to_dict() for d in new_warns], 'changes': changes},
+                          'new_warnings': [d.to_dict() for d in new_warns], 'changes': changes, 'hints': hints},
                          ensure_ascii=False, indent=1))
         return 0 if ok else 1
     print(f"replace {path}:")
@@ -472,6 +504,10 @@ def cmd_replace(path, new_path, base=None, dry=False, allow_errors=False, drops=
         print("changes:")
         for c in changes:
             print("  " + c)
+    if hints:
+        print("hints:")
+        for h in hints:
+            print("  " + h)
     if dry:
         print("dry run: nothing written")
     elif write:

@@ -32,6 +32,12 @@ bin/dovod check "$D/p.dv" >/dev/null 2>&1 || { echo "FAIL: replace: written file
 head -1 "$D/p.dv" | grep -q "^// The smallest" || { echo "FAIL: replace: head comment lost"; fail=1; }
 # --drop: removing a function that is still called is refused
 bin/dovod replace "$D/p.dv" /dev/null --drop greet --dry 2>&1 | grep -q "unknown function .greet." || { echo "FAIL: replace --drop"; fail=1; }
+# hints: a function that callers no longer use (a rename without --drop), a new one nobody calls
+printf 'fn welcome(name: Text) -> Text\n  ex welcome("world") == "Hello, world!"\n  ex welcome("") == "Hello, stranger!"\n{\n  if len(name) == 0 {\n    return "Hello, stranger!"\n  }\n  return "Hello, " + name + "!"\n}\n\nfn main() uses io, env {\n  let a = args()\n  if len(a) > 0 {\n    print(welcome(a[0], "!"))\n  } else {\n    print(welcome(""))\n  }\n}\n' > "$D/ren.dv"
+sed -i 's/welcome(a\[0\], "!")/welcome(a[0])/' "$D/ren.dv"
+out=$(bin/dovod replace "$D/p.dv" "$D/ren.dv" --dry 2>&1)
+echo "$out" | grep -q "^  .greet. was called by main; now nothing calls it" || { echo "FAIL: replace: rename leftover hint"; echo "$out"; fail=1; }
+bin/dovod replace "$D/p.dv" "$D/ren.dv" --drop greet --dry 2>&1 | grep -q "nothing calls it" && { echo "FAIL: replace: hint despite --drop"; fail=1; }
 # --json
 bin/dovod replace "$D/p.dv" tests/agent/two.dv --dry --json 2>&1 | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["written"] is False and d["errors"] and d["errors"][0]["function"]' \
   || { echo "FAIL: replace --json"; fail=1; }

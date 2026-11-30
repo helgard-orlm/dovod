@@ -297,6 +297,8 @@ dovod replace FILE NEW.dv [--base SHA] [--dry] [--drop NAME] [--allow-errors] [-
                             new name = added, `use` lines added; `-` = stdin), check the file as it would be,
                             write only if it passes; errors are grouped by function (callers you did not touch
                             are named as such); --base refuses if the file changed since `context` printed its sha
+                            hints: a function nothing calls any more (a rename left the old one: --drop it),
+                            a new function nothing calls
 dovod spec                  this file
 dovod modules               the modules; `dovod spec NAME` — a module's page; `dovod spec modules` — writing one
 ```
