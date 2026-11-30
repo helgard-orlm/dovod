@@ -261,7 +261,7 @@ def analyse(path, run_examples=True, probe=None):
             exe = os.path.join(tmp, 'test')
             compile_c(csrc, exe, '-O0')
             try:
-                out = subprocess.run([exe], capture_output=True, text=True, timeout=60,
+                out = subprocess.run([exe], capture_output=True, text=True, errors="replace", timeout=60,
                                      preexec_fn=big_stack if os.name == 'posix' else None)
                 lines, crashed = out.stdout.splitlines(), out.returncode != 0
                 why = f"crashed (exit code {out.returncode}; e.g. stack overflow from deep recursion)"

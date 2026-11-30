@@ -151,7 +151,8 @@ habit 'fn main() uses io {
 rm -f "$th"
 # 0.4 modules: each checks on its own; pure ones carry their examples
 bin/dovod check examples/notes.dv >/dev/null 2>&1 || { echo "FAIL: notes.dv (web + json + date + Map)"; fail=1; }
-for m in text json date files proc web; do
+bin/dovod check examples/sdcard.dv >/dev/null 2>&1 || { echo "FAIL: sdcard.dv (disk + ui)"; fail=1; }   # real disks: sudo tests/disk_fake.sh
+for m in text json date files proc web disk; do
   bin/dovod check "dovod/modules/$m/$m.dv" >/dev/null 2>&1 || { echo "FAIL: module $m does not check on its own"; fail=1; }
 done
 tj=$(mktemp)
@@ -186,7 +187,9 @@ if command -v x86_64-w64-mingw32-gcc >/dev/null; then  # cross builds: a Windows
   bin/dovod build examples/player.dv --target win64 -o "$t/p" >/dev/null 2>&1 && file "$t/p.exe" | grep -q "(GUI), x86-64" || { echo "FAIL: win64 build of player.dv"; fail=1; }
   bin/dovod build examples/wordfreq.dv --target win32 -o "$t/w" >/dev/null 2>&1 && file "$t/w.exe" | grep -q "(console), Intel i386" || { echo "FAIL: win32 build of wordfreq.dv"; fail=1; }
   bin/dovod build examples/prices.dv --target win64 -o "$t/pr" >/dev/null 2>&1 || { echo "FAIL: win64 build of prices.dv (ui on Windows)"; fail=1; }
-  rm -f "$t"/p.exe "$t"/w.exe "$t"/pr.exe; rmdir "$t"
+  bin/dovod build examples/sdcard.dv --target win64 -o "$t/sd" >/dev/null 2>&1 && file "$t/sd.exe" | grep -q "(console), x86-64" || { echo "FAIL: win64 build of sdcard.dv (disk on Windows)"; fail=1; }
+  bin/dovod build examples/sdcard.dv --target win32 -o "$t/sd32" >/dev/null 2>&1 || { echo "FAIL: win32 build of sdcard.dv"; fail=1; }
+  rm -f "$t"/p.exe "$t"/w.exe "$t"/pr.exe "$t"/sd.exe "$t"/sd32.exe; rmdir "$t"
 fi
 if command -v clang >/dev/null && command -v node >/dev/null && [ -d /usr/include/wasm32-wasi ]; then  # a page calls Dovod
   t=$(mktemp -d)

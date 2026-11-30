@@ -336,6 +336,13 @@ static void dv_ui_push(dv_text json) {
     }
     dv_ui_pump(0);
 }
+static dv_text dv_ui_event_wait(int ms) {
+    if (!dv_ui_qn) dv_ui_pump(ms); else dv_ui_pump(0);
+    if (!dv_ui_qn) return dv_text_new("tick", 4);
+    dv_text e = dv_ui_q[dv_ui_qh]; dv_ui_qh = (dv_ui_qh + 1) % DV_UI_Q; dv_ui_qn--;
+    return e;
+}
+static dv_text dv_ui_event_now(void) { return dv_ui_event_wait(0); }
 static dv_text dv_ui_event(void) {
     if (!dv_ui_qn) dv_ui_pump(100); else dv_ui_pump(0);
     if (!dv_ui_qn) return dv_text_new("tick", 4);

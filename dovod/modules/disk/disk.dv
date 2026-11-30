@@ -1,0 +1,127 @@
+// Module `disk`: a whole disk — usually a memory card in a reader — read and written sector by sector,
+// past every file system and past the operating system's cache (a read after a write really comes
+// from the card). This is how a card is tested for its true size, wiped, or given a new partition table.
+//
+//   use disk
+//   for d in disk_list() { ... d.path, d.size, d.bus ("usb", "sd", ...), d.system, d.mounts ... }
+//   let h = disk_open(d.path, true)             // 0 = failed, disk_error() says why
+//   let _ok = disk_fill(h, at: 0, n: 1048576, seed: 7)   // stamped test data: every sector says who wrote it
+//   let c = disk_check(h, 0, 1048576, 7)        // DiskCheck: own / lower / higher / stale / bad / other
+//   disk_close(h)
+//
+// The stamp of a sector names the run (seed) and the address it was written to. Reading it back tells
+// what the card did: `own` — kept; `lower`/`higher` — it holds what was written to ANOTHER address
+// (the card maps two addresses to one place: a fake capacity); `stale` — an older run; `bad` — damaged;
+// `other` — no stamp (zeros, junk: the write was lost). `err` — the read itself failed. `first` — the
+// first sector of the piece that is not `own` (-1: all are), so a boundary is found to the sector.
+// Offsets and lengths are multiples of 512 bytes, one transfer is at most 4 MiB (`disk_chunk`).
+//
+// Writing (`disk_open(path, true)`) can destroy everything on that disk. The module does not decide
+// which disk is safe: the program must (see `disk_list`: `system` marks the disk the OS runs from).
+// Windows: needs administrator rights (`disk_admin`, `disk_elevate`); while a disk is open for writing
+// its volumes are locked and dismounted, closing gives them back. Linux: needs root; a disk with a
+// mounted file system cannot be opened. On Linux, device-mapper disks whose name starts with the value
+// of DOVOD_DISK_TEST are listed with bus "test" — that is how a fake card is simulated for tests.
+module disk
+effect disk "read and write whole disks sector by sector (can erase a disk)"
+native "disk.h"
+  links "-ladvapi32", "-lshell32" on win64, win32
+
+const disk_chunk: Int = 4194304                    // the largest single transfer
+
+record DiskInfo { path: Text, size: Int, bus: Text, removable: Bool, system: Bool, mounts: Text, name: Text }
+record DiskCheck { own: Int, lower: Int, higher: Int, hsrc: Int, stale: Int, bad: Int, other: Int, err: Bool, first: Int }
+
+extern fn disk_platform() -> Text uses disk                    // "windows" or "linux"
+extern fn disk_admin() -> Bool uses disk                       // may this program write whole disks?
+extern fn disk_elevate() -> Bool uses disk                     // Windows: start this program again as administrator
+extern fn disk_list_raw() -> List[Text] uses disk              // raw; use disk_list
+extern fn disk_open(path: Text, write: Bool) -> Int uses disk  // a handle, 0 = failed (disk_error says why)
+extern fn disk_error() -> Text uses disk                       // what the last failed call ran into
+extern fn disk_size(h: Int) -> Int uses disk                   // bytes, as the disk CLAIMS
+extern fn disk_close(h: Int) uses disk
+extern fn disk_flush(h: Int) -> Bool uses disk
+extern fn disk_reread(h: Int) -> Bool uses disk                // ask the OS to read the partition table again
+extern fn disk_fill(h: Int, at: Int, n: Int, seed: Int) -> Bool uses disk
+  need at >= 0 and at % 512 == 0 and n > 0 and n % 512 == 0 and n <= disk_chunk
+extern fn disk_zero(h: Int, at: Int, n: Int) -> Bool uses disk
+  need at >= 0 and at % 512 == 0 and n > 0 and n % 512 == 0 and n <= disk_chunk
+extern fn disk_write(h: Int, at: Int, data: Text) -> Bool uses disk
+  need at >= 0 and at % 512 == 0 and len(data) > 0 and len(data) % 512 == 0 and len(data) <= disk_chunk
+extern fn disk_read(h: Int, at: Int, n: Int) -> Opt[Text] uses disk
+  need at >= 0 and at % 512 == 0 and n > 0 and n % 512 == 0 and n <= disk_chunk
+extern fn disk_check_raw(h: Int, at: Int, n: Int, seed: Int) -> Text uses disk   // raw; use disk_check
+  need at >= 0 and at % 512 == 0 and n > 0 and n % 512 == 0 and n <= disk_chunk
+
+// every disk the OS shows (including the system disk — the program must look at `system`)
+fn disk_list() -> List[DiskInfo] uses disk {
+  var out: List[DiskInfo] = []
+  for line in disk_list_raw() {
+    match disk_parse_info(line) {
+      some(d) => { out.push(d) }
+      none => { }
+    }
+  }
+  return out
+}
+
+fn disk_check(h: Int, at: Int, n: Int, seed: Int) -> DiskCheck uses disk
+  need at >= 0 and at % 512 == 0 and n > 0 and n % 512 == 0 and n <= disk_chunk
+{
+  return disk_parse_check(disk_check_raw(h, at, n, seed))
+}
+
+fn disk_parse_info(line: Text) -> Opt[DiskInfo]
+  ex disk_parse_info("/dev/sdb\t31914983424\tusb\t1\t0\t\tGeneric MassStorage") == some(DiskInfo(path: "/dev/sdb", size: 31914983424, bus: "usb", removable: true, system: false, mounts: "", name: "Generic MassStorage"))
+  ex disk_parse_info("\\\\.\\PhysicalDrive0\t512110190592\tnvme\t0\t1\tC:\tSIX X15000") == some(DiskInfo(path: "\\\\.\\PhysicalDrive0", size: 512110190592, bus: "nvme", removable: false, system: true, mounts: "C:", name: "SIX X15000"))
+  ex disk_parse_info("/dev/sdb\tx\tusb\t1\t0\t\tA") == none
+  ex disk_parse_info("/dev/sdb\t5\tusb") == none
+  ex disk_parse_info("/dev/sdb\t-5\tusb\t1\t0\t\tA") == none
+{
+  let f = split(line, "\t")
+  if len(f) != 7 {
+    return none
+  }
+  match parse_int(f[1]) {
+    none => { return none }
+    some(size) => {
+      if size < 0 {
+        return none
+      }
+      return some(DiskInfo(path: f[0], size: size, bus: f[2], removable: f[3] == "1", system: f[4] == "1",
+                           mounts: f[5], name: trim(f[6])))
+    }
+  }
+}
+
+// one "key=number" field of the check line; -1 if it is missing
+fn disk_field(line: Text, key: Text) -> Int
+  ex disk_field("own=5 lower=2", "lower") == 2
+  ex disk_field("own=5 lower=2", "own") == 5
+  ex disk_field("own=5 hsrc=-1", "hsrc") == -1
+  ex disk_field("own=5", "bad") == -1
+  ex disk_field("own=x", "own") == -1
+{
+  for part in split(line, " ") {
+    if starts_with(part, key + "=") {
+      return or_else(parse_int(slice(part, len(key) + 1, len(part))), -1)
+    }
+  }
+  return -1
+}
+
+fn disk_parse_check(line: Text) -> DiskCheck
+  ex disk_parse_check("own=2048 lower=0 higher=0 hsrc=-1 stale=0 bad=0 other=0 err=0 first=-1") == DiskCheck(own: 2048, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1)
+  ex disk_parse_check("own=5 lower=7 higher=1 hsrc=99 stale=2 bad=3 other=4 err=0 first=5") == DiskCheck(own: 5, lower: 7, higher: 1, hsrc: 99, stale: 2, bad: 3, other: 4, err: false, first: 5)
+  ex disk_parse_check("own=0 lower=0 higher=0 hsrc=-1 stale=0 bad=0 other=0 err=1 first=0") == DiskCheck(own: 0, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: true, first: 0)
+  ex disk_parse_check("garbage").err == true
+{
+  let own = disk_field(line, "own")
+  let e = disk_field(line, "err")
+  if own < 0 or e < 0 {
+    return DiskCheck(own: 0, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: true, first: 0)
+  }
+  return DiskCheck(own: own, lower: disk_field(line, "lower"), higher: disk_field(line, "higher"),
+                   hsrc: disk_field(line, "hsrc"), stale: disk_field(line, "stale"), bad: disk_field(line, "bad"),
+                   other: disk_field(line, "other"), err: e == 1, first: disk_field(line, "first"))
+}

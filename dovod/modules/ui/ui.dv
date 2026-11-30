@@ -15,6 +15,7 @@
 //     ui_show(view(m))
 //     while true {
 //       let ev = ui_next()                        // waits at most 100 ms; UiTick = nothing happened
+//                                                 // (ui_next_now() does not wait: for a loop busy with its own work)
 //       if ev == UiClosed { break }
 //       if ev != UiTick { m = update(m, ev)  ui_show(view(m)) }     // (two lines in real code)
 //     }
@@ -65,6 +66,7 @@ extern fn ui_listen(port: Int, lan: Bool) -> Opt[Int] uses ui     // the port re
 extern fn ui_window(title: Text) uses ui
 extern fn ui_push(json: Text) uses ui                             // raw; prefer ui_show
 extern fn ui_event() -> Text uses ui                              // raw; prefer ui_next
+extern fn ui_event_now() -> Text uses ui                          // raw; prefer ui_next_now
 
 fn ui_hex(n: Int) -> Text
   need n >= 0 and n <= 15
@@ -239,4 +241,9 @@ fn ui_show(n: UiNode) uses ui {
 
 fn ui_next() -> UiEv uses ui {
   return ui_parse(ui_event())
+}
+
+// the same without waiting: for a loop that is busy with its own work (UiTick = nothing yet)
+fn ui_next_now() -> UiEv uses ui {
+  return ui_parse(ui_event_now())
 }

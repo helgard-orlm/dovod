@@ -165,7 +165,7 @@ the module**; `dovod spec modules` explains how to write one (native code behind
 Built in: `text` (letters, case, padding, number formats) · `json` · `date` (calendar, clock times) ·
 `files` (folders, sizes, mkdir, append, delete) · `proc` (run programs, env vars, sleep, exit code) ·
 `web` (an HTTP site/API served by the program; fetch URLs) · `ui` (a window drawn by the browser) ·
-`video` · `ble` (Windows) · `mcu` (microcontroller boards). `text`, `json` and `date` are pure Dovod with examples.
+`video` · `ble` (Windows) · `disk` (whole disks sector by sector: test, wipe, partition a memory card) · `mcu` (microcontroller boards). `text`, `json` and `date` are pure Dovod with examples.
 A module's native code is outside the evidence; `trust` says how much of it there is.
 
 ## Statements
