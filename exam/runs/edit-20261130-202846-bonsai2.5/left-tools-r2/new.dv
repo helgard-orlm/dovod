@@ -1,0 +1,68 @@
+fn time_text(pos: Int, dur: Int, left: Bool) -> Text
+  ex time_text(65000, 600000, false) == "1:05 / 10:00"
+  ex time_text(700000, 600000, false) == "10:00 / 10:00"
+  ex time_text(65000, 0, false) == "1:05"
+  ex time_text(65000, 1, false) == "0:00 / 0:00"
+  ex time_text(0, 0, false) == "0:00"
+  ex time_text(65000, 600000, true) == "-8:55 / 10:00"
+  ex time_text(700000, 600000, true) == "-0:00 / 10:00"
+  ex time_text(65000, 0, true) == "1:05"
+{
+  if dur > 0 {
+    if left {
+      return "-" + fmt_time(max(dur - pos, 0)) + " / " + fmt_time(dur)
+    }
+    return fmt_time(min(pos, dur)) + " / " + fmt_time(dur)
+  }
+  return fmt_time(pos)
+}
+
+fn view(p: Player, pos: Int, dur: Int, now: Int) -> UiNode
+  need p.rate > 0
+  ex view(playing(), 65000, 600000, 0) == UiCol(kids: [
+      UiHtml(html: theme),
+      UiRow(kids: [UiButton(id: "prev", arg: 0, label: "⏮"),
+                   UiButton(id: "play", arg: 0, label: "⏸"),
+                   UiButton(id: "next", arg: 0, label: "⏭"),
+                   UiSlider(id: "seek", arg: 0, value: 65000, lo: 0, hi: 600000),
+                   UiText(text: "1:05 / 10:00")]),
+      UiRow(kids: [UiButton(id: "mute", arg: 0, label: "🔊"),
+                   UiSlider(id: "vol", arg: 0, value: 100, lo: 0, hi: 100),
+                   UiText(text: "100%"),
+                   UiSelect(id: "rate", arg: 0, value: "1", options: rate_options()),
+                   UiButton(id: "full", arg: 0, label: "⛶"),
+                   UiButton(id: "open", arg: 0, label: "Открыть…")]),
+      UiText(text: ""),
+      playlist_box(playing())])
+  ex view(new_player([]), 0, 0, 0) == UiCol(kids: [
+      UiHtml(html: theme),
+      UiRow(kids: [UiButton(id: "prev", arg: 0, label: "⏮"),
+                   UiButton(id: "play", arg: 0, label: "▶"),
+                   UiButton(id: "next", arg: 0, label: "⏭"),
+                   UiSlider(id: "seek", arg: 0, value: 0, lo: 0, hi: 1),
+                   UiText(text: "0:00")]),
+      UiRow(kids: [UiButton(id: "mute", arg: 0, label: "🔊"),
+                   UiSlider(id: "vol", arg: 0, value: 100, lo: 0, hi: 100),
+                   UiText(text: "100%"),
+                   UiSelect(id: "rate", arg: 0, value: "1", options: rate_options()),
+                   UiButton(id: "full", arg: 0, label: "⛶"),
+                   UiButton(id: "open", arg: 0, label: "Открыть…")]),
+      UiText(text: "Перетащите видео в окно плеера или нажмите «Открыть»"),
+      playlist_box(new_player([]))])
+{
+  return UiCol(kids: [
+    UiHtml(html: theme),
+    UiRow(kids: [UiButton(id: "prev", arg: 0, label: "⏮"),
+                 UiButton(id: "play", arg: 0, label: play_label(p)),
+                 UiButton(id: "next", arg: 0, label: "⏭"),
+                 UiSlider(id: "seek", arg: 0, value: slider_pos(pos, dur), lo: 0, hi: max(dur, 1)),
+                 UiText(text: time_text(pos, dur, false))]),
+    UiRow(kids: [UiButton(id: "mute", arg: 0, label: mute_label(p)),
+                 UiSlider(id: "vol", arg: 0, value: p.vol, lo: 0, hi: 100),
+                 UiText(text: vol_label(p)),
+                 UiSelect(id: "rate", arg: 0, value: rate_text(p.rate), options: rate_options()),
+                 UiButton(id: "full", arg: 0, label: "⛶"),
+                 UiButton(id: "open", arg: 0, label: "Открыть…")]),
+    UiText(text: panel_note(p, now)),
+    playlist_box(p)])
+}

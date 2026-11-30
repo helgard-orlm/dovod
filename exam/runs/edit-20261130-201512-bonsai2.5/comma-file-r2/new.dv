@@ -1,0 +1,43 @@
+fn rate_of(t: Text) -> Opt[Int]
+  ex rate_of("1") == some(100)
+  ex rate_of("0.5") == some(50)
+  ex rate_of("1.25") == some(125)
+  ex rate_of("0.25") == some(25)
+  ex rate_of("4") == some(400)
+  ex rate_of("") == none
+  ex rate_of("x") == none
+  ex rate_of("1.2.3") == none
+  ex rate_of("1.x") == none
+  ex rate_of("e.5") == none
+  ex rate_of("1,5") == some(150)
+  ex rate_of("0,5") == some(50)
+  ex rate_of("1,25") == some(125)
+  ex rate_of("1,5,3") == none
+  ex rate_of("1.5,3") == none
+{
+  let t2 = replace(t, ",", ".")
+  let parts = split(t2, ".")
+  if len(parts) == 1 {
+    match parse_int(parts[0]) {
+      none => { return none }
+      some(w) => { return some(w * 100) }
+    }
+  }
+  if len(parts) != 2 {
+    return none
+  }
+  match parse_int(parts[0]) {
+    none => { return none }
+    some(w) => {
+      match parse_int(parts[1]) {
+        none => { return none }
+        some(f) => {
+          if len(parts[1]) == 1 {
+            return some(w * 100 + f * 10)
+          }
+          return some(w * 100 + f)
+        }
+      }
+    }
+  }
+}

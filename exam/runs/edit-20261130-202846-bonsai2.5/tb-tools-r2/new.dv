@@ -1,0 +1,18 @@
+fn human(bytes: Int) -> Text
+  need bytes >= 0
+  ex human(31914983424) == "31.9 ГБ"
+  ex human(7948206080) == "7.9 ГБ"
+  ex human(268435456) == "268 МБ"
+  ex human(1000) == "0 МБ"
+  ex human(1000000000000) == "1.0 ТБ"
+  ex human(1500000000000) == "1.5 ТБ"
+  ex human(999999999999) == "999.9 ГБ"
+{
+  if bytes >= 1000000000000 {
+    return dec1(bytes / 100000000000) + " ТБ"
+  }
+  if bytes >= 1000000000 {
+    return dec1(bytes / 100000000) + " ГБ"
+  }
+  return show(bytes / 1000000) + " МБ"
+}

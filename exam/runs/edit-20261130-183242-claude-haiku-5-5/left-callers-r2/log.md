@@ -1,0 +1,170 @@
+
+## user
+`dovod context prog.dv time_text --callers` printed:
+```
+// context of `time_text` in prog.dv — what you need to change it, bodies of other functions left out
+// file sha256 77bce4769bda9c8e  (`dovod replace prog.dv NEW.dv --base 77bce4769bda9c8e` refuses if the file changed)
+
+// --- `time_text` itself — prog.dv:479–490: self-checked, examples 5/5, blocks run 2/2
+fn time_text(pos: Int, dur: Int) -> Text
+  ex time_text(65000, 600000) == "1:05 / 10:00"
+  ex time_text(700000, 600000) == "10:00 / 10:00"
+  ex time_text(65000, 0) == "1:05"
+  ex time_text(65000, 1) == "0:00 / 0:00"
+  ex time_text(0, 0) == "0:00"
+{
+  if dur > 0 {
+    return fmt_time(min(pos, dur)) + " / " + fmt_time(dur)
+  }
+  return fmt_time(pos)
+}
+
+// --- what `time_text` calls (1) — contracts only
+fn fmt_time(ms: Int) -> Text   // prog.dv:80, self-checked
+  ex fmt_time(0) == "0:00"
+  ex fmt_time(65999) == "1:05"
+  // +4 more example(s)
+
+// --- who calls `time_text` (1 function(s)) — call sites
+prog.dv:597 in `view`: UiText(text: time_text(pos, dur))]),
+
+// --- caller `view` in full — prog.dv:558–606: self-checked, examples 2/2, blocks run 1/1
+// the whole panel: what is on screen is a pure function of the player's state
+fn view(p: Player, pos: Int, dur: Int, now: Int) -> UiNode
+  need p.rate > 0
+  ex view(playing(), 65000, 600000, 0) == UiCol(kids: [
+      UiHtml(html: theme),
+      UiRow(kids: [UiButton(id: "prev", arg: 0, label: "⏮"),
+                   UiButton(id: "play", arg: 0, label: "⏸"),
+                   UiButton(id: "next", arg: 0, label: "⏭"),
+                   UiSlider(id: "seek", arg: 0, value: 65000, lo: 0, hi: 600000),
+                   UiText(text: "1:05 / 10:00")]),
+      UiRow(kids: [UiButton(id: "mute", arg: 0, label: "🔊"),
+                   UiSlider(id: "vol", arg: 0, value: 100, lo: 0, hi: 100),
+                   UiText(text: "100%"),
+                   UiSelect(id: "rate", arg: 0, value: "1", options: rate_options()),
+                   UiButton(id: "full", arg: 0, label: "⛶"),
+                   UiButton(id: "open", arg: 0, label: "Открыть…")]),
+      UiText(text: ""),
+      playlist_box(playing())])
+  ex view(new_player([]), 0, 0, 0) == UiCol(kids: [
+      UiHtml(html: theme),
+      UiRow(kids: [UiButton(id: "prev", arg: 0, label: "⏮"),
+                   UiButton(id: "play", arg: 0, label: "▶"),
+                   UiButton(id: "next", arg: 0, label: "⏭"),
+                   UiSlider(id: "seek", arg: 0, value: 0, lo: 0, hi: 1),
+                   UiText(text: "0:00")]),
+      UiRow(kids: [UiButton(id: "mute", arg: 0, label: "🔊"),
+                   UiSlider(id: "vol", arg: 0, value: 100, lo: 0, hi: 100),
+                   UiText(text: "100%"),
+                   UiSelect(id: "rate", arg: 0, value: "1", options: rate_options()),
+                   UiButton(id: "full", arg: 0, label: "⛶"),
+                   UiButton(id: "open", arg: 0, label: "Открыть…")]),
+      UiText(text: "Перетащите видео в окно плеера или нажмите «Открыть»"),
+      playlist_box(new_
+
+## assistant (11793 read, 2859 wrote)
+```dovod
+fn time_text(pos: Int, dur: Int, left: Bool) -> Text
+  ex time_text(65000, 600000, false) == "1:05 / 10:00"
+  ex time_text(700000, 600000, false) == "10:00 / 10:00"
+  ex time_text(65000, 0, false) == "1:05"
+  ex time_text(65000, 1, false) == "0:00 / 0:00"
+  ex time_text(0, 0, false) == "0:00"
+  ex time_text(65000, 600000, true) == "-8:55 / 10:00"
+  ex time_text(65000, 0, true) == "1:05"
+{
+  if dur > 0 {
+    if left {
+      return "-" + fmt_time(dur - min(pos, dur)) + " / " + fmt_time(dur)
+    }
+    return fmt_time(min(pos, dur)) + " / " + fmt_time(dur)
+  }
+  return fmt_time(pos)
+}
+
+fn view(p: Player, pos: Int, dur: Int, now: Int) -> UiNode
+  need p.rate > 0
+  ex view(playing(), 65000, 600000, 0) == UiCol(kids: [
+      UiHtml(html: theme),
+      UiRow(kids: [UiButton(id: "prev", arg: 0, label: "⏮"),
+                   UiButton(id: "play", arg: 0, label: "⏸"),
+                   UiButton(id: "next", arg: 0, label: "⏭"),
+                   UiSlider(id: "seek", arg: 0, value: 65000, lo: 0, hi: 600000),
+                   UiText(text: "1:05 / 10:00")]),
+      UiRow(kids: [UiButton(id: "mute", arg: 0, label: "🔊"),
+                   UiSlider(id: "vol", arg: 0, value: 100, lo: 0, hi: 100),
+                   UiText(text: "100%"),
+                   UiSelect(id: "rate", arg: 0, value: "1", options: rate_options()),
+                   UiButton(id: "full", arg: 0, label: "⛶"),
+                   UiButton(id: "open", arg: 0, label: "Открыть…")]),
+      UiText(text: ""),
+      playlist_box(playing())])
+  ex view(new_player([]), 0, 0, 0) == UiCol(kids: [
+      UiHtml(html: theme),
+      UiRow(kids: [UiButton(id: "prev", arg: 0, label: "⏮"),
+                   UiButton(id: "play", arg: 0, label: "▶"),
+                   UiButton(id: "next", arg: 0, label: "⏭"),
+                   UiSlider(id: "seek", arg: 0, value: 0, lo: 0, hi: 1),
+                   UiText(text: "0:00")]),
+      UiRow(kids: [UiButton(id: "mute", arg: 0, label: "🔊"),
+                   UiSlider(id: "vol", arg: 0, value: 100, lo: 0, hi: 100),
+                   UiText(text: "100%"),
+                   UiSelect(id: "rate", arg: 0, value: "1", options: rate_options()),
+                   UiButton(id: "full", arg: 0, label: "⛶"),
+                   UiButton(id: "open", arg: 0, label: "Открыть…")]),
+      UiText(text: "Перетащите видео в окно плеера или нажмите «Открыть»"),
+      playlist_box(new_player([]))])
+{
+  return UiCol(kids: [
+    UiHtml(html: theme),
+    UiRow(kids: [UiButton(id: "prev", arg: 0, label: "⏮"),
+                 UiButton(id: "play", arg: 0, label: play_label(p)),
+                 UiButton(id: "next", arg: 0, label: "⏭"),
+                 UiSlider(id: "seek", arg: 0, value: slider_pos(pos, dur), lo: 0, hi: max(dur, 1)),
+                 UiText(text: time_text(pos, dur, false))]),
+    UiRow(kids: [UiButton(id: "mute", arg: 0, label: mute_label(p)),
+                 UiSlider(id: "vol", arg: 0, value: p.vol, lo: 0, hi: 100),
+                 UiText(text: vol_label(p)),
+                 UiSelect(id: "rate", arg: 0, value: rate_text(p.rate), options: rate_options()),
+                 UiButton(id: "full", arg: 0, label: "⛶"),
+                 UiButton(id: "open", arg: 0, label: "Открыть…")]),
+    UiText(text: panel_note(p, now)),
+    playlist_box(p)])
+}
+```
+
+## result of attempt 1: OK
+```
+replace prog.dv:
+  fn time_text: replaced (was lines 479–490)
+  fn view: replaced (was lines 558–606)
+check before: OK: 37 function(s), 187 example(s) passed
+check after:  OK: 37 function(s), 189 example(s) passed
+changes:
+  time_text: self-checked, examples 5/5, blocks run 2/2
+    -> self-checked, examples 7/7, blocks run 3/3
+  view: unchanged — self-checked, examples 2/2, blocks run 1/1
+  view: proof 1/1 claims hold for every input
+written; file sha256 now 1fd2b33ad6bc4420
+```
+
+## record
+```
+{
+ "arm": "callers",
+ "task": "left",
+ "calls": 1,
+ "read": 11793,
+ "wrote": 2859,
+ "sec": 11.647639989852905,
+ "needs": 0,
+ "attempts": 1,
+ "checked": true,
+ "hidden": 4,
+ "hidden_total": 4,
+ "absent_ok": true,
+ "hidden_detail": "[]",
+ "pass": true
+}
+```

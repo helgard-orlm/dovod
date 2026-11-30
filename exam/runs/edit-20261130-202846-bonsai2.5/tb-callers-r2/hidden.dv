@@ -1,0 +1,31 @@
+use "prog.dv"
+
+fn hidden_0() -> Bool
+  ex hidden_0()
+{
+  return human(2000000000000) == "2.0 ТБ"
+}
+
+fn hidden_1() -> Bool
+  ex hidden_1()
+{
+  return human(1500000000000) == "1.5 ТБ"
+}
+
+fn hidden_2() -> Bool
+  ex hidden_2()
+{
+  return human(999999999999) == "999.9 ГБ"
+}
+
+fn hidden_3() -> Bool
+  ex hidden_3()
+{
+  return human(31914983424) == "31.9 ГБ"
+}
+
+fn hidden_4() -> Bool
+  ex hidden_4()
+{
+  return human(268435456) == "268 МБ"
+}

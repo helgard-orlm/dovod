@@ -1,0 +1,53 @@
+[
+ {
+  "arm": "file",
+  "task": "step",
+  "calls": 1,
+  "read": 32688,
+  "wrote": 80,
+  "sec": 47.583221673965454,
+  "needs": 0,
+  "attempts": 1,
+  "checked": false,
+  "hidden": 0,
+  "hidden_total": 5,
+  "absent_ok": null,
+  "overflow": "{\"error\":{\"code\":400,\"message\":\"request (32804 tokens) exceeds the available context size (32768 tokens), try increasing it\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":32804,\"n_ctx\":32768}}",
+  "pass": false,
+  "run": 1
+ },
+ {
+  "arm": "tools",
+  "task": "step",
+  "calls": 3,
+  "read": 29911,
+  "wrote": 18165,
+  "sec": 159.05239462852478,
+  "needs": 1,
+  "attempts": 2,
+  "checked": true,
+  "hidden": 5,
+  "hidden_total": 5,
+  "absent_ok": true,
+  "hidden_detail": "[]",
+  "pass": true,
+  "run": 1
+ },
+ {
+  "arm": "callers",
+  "task": "step",
+  "calls": 2,
+  "read": 18276,
+  "wrote": 14634,
+  "sec": 124.25612568855286,
+  "needs": 0,
+  "attempts": 2,
+  "checked": true,
+  "hidden": 5,
+  "hidden_total": 5,
+  "absent_ok": true,
+  "hidden_detail": "[]",
+  "pass": true,
+  "run": 1
+ }
+]

@@ -1,0 +1,25 @@
+use "prog.dv"
+
+fn hidden_0() -> Bool
+  ex hidden_0()
+{
+  return time_text(65000, 600000, true) == "-8:55 / 10:00"
+}
+
+fn hidden_1() -> Bool
+  ex hidden_1()
+{
+  return time_text(65000, 600000, false) == "1:05 / 10:00"
+}
+
+fn hidden_2() -> Bool
+  ex hidden_2()
+{
+  return time_text(65000, 0, true) == "1:05"
+}
+
+fn hidden_3() -> Bool
+  ex hidden_3()
+{
+  return time_text(0, 0, false) == "0:00"
+}

@@ -1,0 +1,53 @@
+[
+ {
+  "arm": "file",
+  "task": "tb",
+  "calls": 1,
+  "read": 32694,
+  "wrote": 72,
+  "sec": 39.51065182685852,
+  "needs": 0,
+  "attempts": 1,
+  "checked": false,
+  "hidden": 0,
+  "hidden_total": 5,
+  "absent_ok": null,
+  "overflow": "{\"error\":{\"code\":400,\"message\":\"request (32810 tokens) exceeds the available context size (32768 tokens), try increasing it\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":32810,\"n_ctx\":32768}}",
+  "pass": false,
+  "run": 1
+ },
+ {
+  "arm": "file",
+  "task": "days",
+  "calls": 1,
+  "read": 32674,
+  "wrote": 92,
+  "sec": 1.8015103340148926,
+  "needs": 0,
+  "attempts": 1,
+  "checked": false,
+  "hidden": 0,
+  "hidden_total": 4,
+  "absent_ok": null,
+  "overflow": "{\"error\":{\"code\":400,\"message\":\"request (32790 tokens) exceeds the available context size (32768 tokens), try increasing it\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":32790,\"n_ctx\":32768}}",
+  "pass": false,
+  "run": 1
+ },
+ {
+  "arm": "file",
+  "task": "rename",
+  "calls": 1,
+  "read": 32668,
+  "wrote": 99,
+  "sec": 1.8612990379333496,
+  "needs": 0,
+  "attempts": 1,
+  "checked": false,
+  "hidden": 0,
+  "hidden_total": 3,
+  "absent_ok": null,
+  "overflow": "{\"error\":{\"code\":400,\"message\":\"request (32784 tokens) exceeds the available context size (32768 tokens), try increasing it\",\"type\":\"exceed_context_size_error\",\"n_prompt_tokens\":32784,\"n_ctx\":32768}}",
+  "pass": false,
+  "run": 1
+ }
+]
