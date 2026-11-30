@@ -1,0 +1,80 @@
+[
+ {
+  "id": "tb",
+  "file": "examples/sdcard.dv",
+  "fn": "human",
+  "prompt": "Change `human` so that sizes of 1 TB (1 000 000 000 000 bytes) and more are shown in terabytes with one decimal, like the gigabytes: \"1.5 ТБ\". Below 1 TB nothing changes.",
+  "hidden": [
+   "human(2000000000000) == \"2.0 ТБ\"",
+   "human(1500000000000) == \"1.5 ТБ\"",
+   "human(999999999999) == \"999.9 ГБ\"",
+   "human(31914983424) == \"31.9 ГБ\"",
+   "human(268435456) == \"268 МБ\""
+  ]
+ },
+ {
+  "id": "days",
+  "file": "examples/sdcard.dv",
+  "fn": "minutes",
+  "prompt": "Change `minutes` so that 24 hours and more are shown as days and hours, without minutes: \"≈ 1 д 2 ч\". Shorter times stay exactly as they are now.",
+  "hidden": [
+   "minutes(93600000) == \"≈ 1 д 2 ч\"",
+   "minutes(7500000) == \"≈ 2 ч 5 мин\"",
+   "minutes(30000) == \"меньше минуты\"",
+   "minutes(600000) == \"≈ 10 мин\""
+  ]
+ },
+ {
+  "id": "step",
+  "file": "examples/sdcard.dv",
+  "fn": "piece_len",
+  "prompt": "Give `piece_len` a third parameter `step: Int` (the piece size; it must be > 0) used instead of the constant `disk_chunk`. Every place that calls `piece_len` passes `disk_chunk`, so the program behaves exactly as before.",
+  "hidden": [
+   "piece_len(0, 9437184, 1048576) == 1048576",
+   "piece_len(0, 9437184, disk_chunk) == 4194304",
+   "piece_len(8388608, 9437184, disk_chunk) == 1048576",
+   "len(full_plan(5242880)) == 5",
+   "wipe_plan(5242880) == [OpZero(at: 0, n: 4194304), OpZero(at: 4194304, n: 1048576), OpFlush, OpReread]"
+  ]
+ },
+ {
+  "id": "rename",
+  "file": "examples/sdcard.dv",
+  "fn": "dec1",
+  "prompt": "Rename the function `dec1` to `one_decimal` everywhere (the definition and every call). Behaviour stays the same; no function named `dec1` may remain.",
+  "hidden": [
+   "one_decimal(79) == \"7.9\"",
+   "human(7948206080) == \"7.9 ГБ\"",
+   "speed(10485760, 1000) == \"10.4 МБ/с\""
+  ],
+  "absent": [
+   "\\bdec1\\b"
+  ]
+ },
+ {
+  "id": "comma",
+  "file": "examples/player.dv",
+  "fn": "rate_of",
+  "prompt": "Make `rate_of` also accept a comma as the decimal separator: \"1,5\" means the same as \"1.5\". Everything else stays as it is (text with more than one separator is still `none`).",
+  "hidden": [
+   "rate_of(\"1,5\") == some(150)",
+   "rate_of(\"0,25\") == some(25)",
+   "rate_of(\"1.5\") == some(150)",
+   "rate_of(\"1,2,3\") == none",
+   "rate_of(\"1.2,3\") == none",
+   "rate_of(\"4\") == some(400)"
+  ]
+ },
+ {
+  "id": "left",
+  "file": "examples/player.dv",
+  "fn": "time_text",
+  "prompt": "Give `time_text` a third parameter `left: Bool`. When `left` is true and the duration is known (dur > 0), the first part shows the time remaining with a minus sign: \"-8:55 / 10:00\" for pos 65000, dur 600000. With `left` false it behaves exactly as now. The existing caller passes false.",
+  "hidden": [
+   "time_text(65000, 600000, true) == \"-8:55 / 10:00\"",
+   "time_text(65000, 600000, false) == \"1:05 / 10:00\"",
+   "time_text(65000, 0, true) == \"1:05\"",
+   "time_text(0, 0, false) == \"0:00\""
+  ]
+ }
+]

@@ -1,0 +1,25 @@
+use "prog.dv"
+
+fn hidden_0() -> Bool
+  ex hidden_0()
+{
+  return minutes(93600000) == "≈ 1 д 2 ч"
+}
+
+fn hidden_1() -> Bool
+  ex hidden_1()
+{
+  return minutes(7500000) == "≈ 2 ч 5 мин"
+}
+
+fn hidden_2() -> Bool
+  ex hidden_2()
+{
+  return minutes(30000) == "меньше минуты"
+}
+
+fn hidden_3() -> Bool
+  ex hidden_3()
+{
+  return minutes(600000) == "≈ 10 мин"
+}

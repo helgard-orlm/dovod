@@ -1,0 +1,19 @@
+use "prog.dv"
+
+fn hidden_0() -> Bool
+  ex hidden_0()
+{
+  return one_decimal(79) == "7.9"
+}
+
+fn hidden_1() -> Bool
+  ex hidden_1()
+{
+  return human(7948206080) == "7.9 ГБ"
+}
+
+fn hidden_2() -> Bool
+  ex hidden_2()
+{
+  return speed(10485760, 1000) == "10.4 МБ/с"
+}

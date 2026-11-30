@@ -1,0 +1,23 @@
+fn minutes(ms: Int) -> Text
+  need ms >= 0
+  ex minutes(30000) == "меньше минуты"
+  ex minutes(600000) == "≈ 10 мин"
+  ex minutes(7500000) == "≈ 2 ч 5 мин"
+  ex minutes(86399999) == "≈ 23 ч 59 мин"
+  ex minutes(86400000) == "≈ 1 д 0 ч"
+  ex minutes(93600000) == "≈ 1 д 2 ч"
+  ex minutes(183600000) == "≈ 2 д 3 ч"
+  ex minutes(172740000) == "≈ 1 д 23 ч"
+{
+  let m = ms / 60000
+  if m < 1 {
+    return "меньше минуты"
+  }
+  if m < 60 {
+    return "≈ " + show(m) + " мин"
+  }
+  if m < 1440 {
+    return "≈ " + show(m / 60) + " ч " + show(m % 60) + " мин"
+  }
+  return "≈ " + show(m / 1440) + " д " + show((m % 1440) / 60) + " ч"
+}

@@ -1,0 +1,1494 @@
+// SD-проверка — честный объём карты памяти, ремонт поддельной, стирание. Окно в браузере (`ui`),
+// диск сектор за сектором (`disk`).
+// Run:    sudo dovod run examples/sdcard.dv          (Linux: needs root)
+// Build:  dovod build examples/sdcard.dv --target win64   -> one .exe; asks for administrator rights itself
+//
+// How a fake card is caught. Every 512-byte sector is written with a stamp: this run + its own address.
+// Writes go from the END of the card to the beginning, reads from the beginning. A fake card maps its
+// upper addresses onto real lower ones (or drops them); the lower address is written LATER, so reading
+// the upper one returns the lower one's stamp (`lower` in DiskCheck) or no stamp at all — the card is
+// caught at the first address that does not keep its own data.
+//   Quick test: 256 KiB at a power-of-two grid (≤ 65 points), then halving the gap down to 256 KiB.
+//     Catches the usual fakes (addresses cut to fewer bits, or writes dropped); not every exotic one.
+//   Full test: the whole range in 4 MiB pieces — catches any mapping; slow (the card's own speed).
+//   Repair: quick test -> full test of what looked real -> a new MBR with ONE FAT32 partition that ends
+//     before the first bad place. The card's controller keeps lying about its size; nothing outside a
+//     factory tool can change that — but no file will land beyond the real end again.
+//   Wipe: zeros over the real part (the closest thing to a "low-level format" a card reader allows).
+use ui
+use disk
+use files
+
+const mib: Int = 1048576
+const probe_blk: Int = 262144
+const part_start: Int = 8192                 // the partition starts at 4 MiB (sectors), like the SD standard
+const vol_label: Text = "SDCARD     "        // 11 bytes
+const log_name: Text = "SDCard-log.txt"      // in the folder the program runs in (next to the .exe)
+
+enum Op { OpFill(at: Int, n: Int), OpCheck(at: Int, n: Int), OpZero(at: Int, n: Int), OpPut(at: Int, data: Text), OpFlush, OpReread }
+enum Res { ROk, RFail(why: Text), RChecked(c: DiskCheck) }
+record Got { at: Int, n: Int, c: DiskCheck }
+enum Stage { SIdle, SQuick, SRefine(lo: Int, hi: Int), SFull(upto: Int), SFix(real: Int), SWipe }
+record Verdict { path: Text, claimed: Int, real: Int, how: Text, kind: Text, fixed: Bool }
+record Fat { start: Int, sectors: Int, spc: Int, reserved: Int, fatsz: Int, clusters: Int }
+record Model {
+  platform: Text, admin: Bool, disks: List[DiskInfo], sel: Text, ask: Int, want: Text,
+  stage: Stage, plan: List[Op], pos: Int, seed: Int, got: List[Got], fixing: Bool, kind: Text,
+  total: Int, done: Int, wbytes: Int, wms: Int, rbytes: Int, rms: Int, started: Int,
+  known: Opt[Verdict], msg: Text
+}
+
+// ---------------------------------------------------------------------------------------- numbers --
+
+fn pow2_at_least(x: Int) -> Int
+  need x >= 1 and x <= 4611686018427387904
+  ex pow2_at_least(1) == 1
+  ex pow2_at_least(5) == 8
+  ex pow2_at_least(8) == 8
+  ex pow2_at_least(9) == 16
+{
+  var p = 1
+  while p < x {
+    p = p * 2
+  }
+  return p
+}
+
+fn align_down(x: Int, a: Int) -> Int
+  need x >= 0 and a > 0
+  ex align_down(10, 4) == 8
+  ex align_down(8, 4) == 8
+  ex align_down(3, 4) == 0
+{
+  return x / a * a
+}
+
+// the grid step of the quick test: a power of two, at least 4 MiB, at most ~64 points on the card
+// (a cheap card spends about a second on every scattered write: 256 points took minutes)
+fn probe_step(size: Int) -> Int
+  need size > 0
+  ex probe_step(32000000000) == 536870912
+  ex probe_step(8000000000) == 134217728
+  ex probe_step(268435456) == 4194304
+  ex probe_step(1) == 4194304
+{
+  return max(4 * mib, pow2_at_least((size + 63) / 64))
+}
+
+// where the quick test writes: every step from 0, plus one block at the very end of the card
+fn probe_points(size: Int, step: Int) -> List[Int]
+  need size > 0 and step > 0
+  ex probe_points(16777216, 4194304) == [0, 4194304, 8388608, 12582912, 16515072]
+  ex probe_points(12582912, 4194304) == [0, 4194304, 8388608, 12320768]
+  ex probe_points(262144, 4194304) == [0]
+  ex probe_points(100000, 4194304) == []
+{
+  var out: List[Int] = []
+  var at = 0
+  while at + probe_blk <= size {
+    out.push(at)
+    at = at + step
+  }
+  if size >= probe_blk {
+    let last = align_down(size - probe_blk, 4096)
+    if len(out) > 0 and out[len(out) - 1] != last {
+      out.push(last)
+    }
+  }
+  return out
+}
+
+fn reversed(xs: List[Int]) -> List[Int]
+  ex reversed([1, 2, 3]) == [3, 2, 1]
+  ex reversed([]) == []
+{
+  var out: List[Int] = []
+  var i = len(xs) - 1
+  while i >= 0 {
+    out.push(xs[i])
+    i = i - 1
+  }
+  return out
+}
+
+// ------------------------------------------------------------------------------------------ plans --
+
+fn quick_plan(size: Int) -> List[Op]
+  need size > 0
+  ex quick_plan(8388608) == [OpFill(at: 8126464, n: 262144), OpFill(at: 4194304, n: 262144), OpFill(at: 0, n: 262144), OpFlush,
+                             OpCheck(at: 0, n: 262144), OpCheck(at: 4194304, n: 262144), OpCheck(at: 8126464, n: 262144)]
+{
+  let pts = probe_points(size, probe_step(size))
+  var out: List[Op] = []
+  for p in reversed(pts) {
+    out.push(OpFill(at: p, n: probe_blk))
+  }
+  out.push(OpFlush)
+  for q in pts {
+    out.push(OpCheck(at: q, n: probe_blk))
+  }
+  return out
+}
+
+// the piece [from, upto) in transfers of at most 4 MiB, ascending
+fn pieces(from: Int, upto: Int) -> List[Int]
+  need from >= 0 and from <= upto
+  ex pieces(0, 9437184) == [0, 4194304, 8388608]
+  ex pieces(0, 8388608) == [0, 4194304]
+  ex pieces(512, 512) == []
+{
+  var out: List[Int] = []
+  var at = from
+  while at < upto {
+    out.push(at)
+    at = at + disk_chunk
+  }
+  return out
+}
+
+fn piece_len(at: Int, upto: Int) -> Int
+  need at < upto
+  ex piece_len(0, 9437184) == 4194304
+  ex piece_len(8388608, 9437184) == 1048576
+{
+  return min(disk_chunk, upto - at)
+}
+
+// full test of [0, upto): fill from the end, read from the start
+fn full_plan(upto: Int) -> List[Op]
+  need upto > 0
+  ex full_plan(5242880) == [OpFill(at: 4194304, n: 1048576), OpFill(at: 0, n: 4194304), OpFlush,
+                            OpCheck(at: 0, n: 4194304), OpCheck(at: 4194304, n: 1048576)]
+{
+  let ps = pieces(0, upto)
+  var out: List[Op] = []
+  for p in reversed(ps) {
+    out.push(OpFill(at: p, n: piece_len(p, upto)))
+  }
+  out.push(OpFlush)
+  for q in ps {
+    out.push(OpCheck(at: q, n: piece_len(q, upto)))
+  }
+  return out
+}
+
+fn wipe_plan(upto: Int) -> List[Op]
+  need upto > 0
+  ex wipe_plan(5242880) == [OpZero(at: 0, n: 4194304), OpZero(at: 4194304, n: 1048576), OpFlush, OpReread]
+{
+  var out: List[Op] = []
+  for p in pieces(0, upto) {
+    out.push(OpZero(at: p, n: piece_len(p, upto)))
+  }
+  out.push(OpFlush)
+  out.push(OpReread)
+  return out
+}
+
+// one halving step between a known good end `lo` and a known bad start `hi`
+fn refine_mid(lo: Int, hi: Int) -> Int
+  need lo >= 0 and lo < hi
+  ex refine_mid(0, 134217728) == 67108864
+  ex refine_mid(4194304, 6291456) == 5242880
+  ex refine_mid(4194304, 4718592) == 4456448
+  ex refine_mid(4194304, 4456448) == 4194304
+  ex refine_mid(4194304, 5767168) == 4980736
+{
+  return lo + align_down((hi - lo) / 2, probe_blk)
+}
+
+fn refine_plan(lo: Int, hi: Int) -> List[Op]
+  need lo >= 0 and lo < hi
+  ex refine_plan(0, 134217728) == [OpFill(at: 67108864, n: 262144), OpFlush, OpCheck(at: 67108864, n: 262144), OpCheck(at: 0, n: 262144)]
+  ex refine_plan(4194304, 4325376) == [OpFill(at: 4194304, n: 131072), OpFlush, OpCheck(at: 4194304, n: 131072), OpCheck(at: 0, n: 262144)]
+{
+  let mid = refine_mid(lo, hi)
+  let n = min(probe_blk, hi - mid)
+  return [OpFill(at: mid, n: n), OpFlush, OpCheck(at: mid, n: n), OpCheck(at: 0, n: probe_blk)]
+}
+
+fn op_bytes(o: Op) -> Int
+  ex op_bytes(OpFill(at: 0, n: 512)) == 512
+  ex op_bytes(OpCheck(at: 512, n: 1024)) == 1024
+  ex op_bytes(OpPut(at: 0, data: "ab")) == 2
+  ex op_bytes(OpFlush) == 0
+{
+  match o {
+    OpFill(n) => { return n }
+    OpCheck(n) => { return n }
+    OpZero(n) => { return n }
+    OpPut(data) => { return len(data) }
+    OpFlush, OpReread => { return 0 }
+  }
+}
+
+fn plan_bytes(ops: List[Op]) -> Int
+  ex plan_bytes([OpFill(at: 0, n: 512), OpFlush, OpCheck(at: 0, n: 512)]) == 1024
+  ex plan_bytes([]) == 0
+{
+  var s = 0
+  for o in ops {
+    s = s + op_bytes(o)
+  }
+  return s
+}
+
+// --------------------------------------------------------------------------------------- judging --
+
+fn ok_check(g: Got) -> Bool
+  ex ok_check(Got(at: 0, n: 1024, c: DiskCheck(own: 2, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1))) == true
+  ex ok_check(Got(at: 0, n: 1024, c: DiskCheck(own: 1, lower: 1, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: 1))) == false
+  ex ok_check(Got(at: 0, n: 1024, c: DiskCheck(own: 2, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: true, first: 0))) == false
+{
+  return not g.c.err and g.c.own * 512 == g.n
+}
+
+// the place holds only its own data and data written to HIGHER addresses: the fault is up there, not here
+fn only_higher(g: Got) -> Bool
+  ex only_higher(Got(at: 0, n: 1024, c: DiskCheck(own: 1, lower: 0, higher: 1, hsrc: 9, stale: 0, bad: 0, other: 0, err: false, first: 1))) == true
+  ex only_higher(Got(at: 0, n: 1024, c: DiskCheck(own: 0, lower: 1, higher: 1, hsrc: 9, stale: 0, bad: 0, other: 0, err: false, first: 0))) == false
+  ex only_higher(Got(at: 0, n: 1024, c: DiskCheck(own: 2, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1))) == false
+{
+  return not g.c.err and g.c.higher > 0 and (g.c.own + g.c.higher) * 512 == g.n
+}
+
+fn lower_of(a: Int, b: Int) -> Int
+  ex lower_of(-1, 5) == 5
+  ex lower_of(7, 5) == 5
+  ex lower_of(3, 5) == 3
+  ex lower_of(3, -1) == 3
+{
+  if a < 0 {
+    return b
+  }
+  if b < 0 {
+    return a
+  }
+  return min(a, b)
+}
+
+// the lowest byte address proven not to keep its data; -1 if none
+fn first_bad(gs: List[Got]) -> Int
+  ex first_bad([]) == -1
+  ex first_bad([Got(at: 0, n: 512, c: DiskCheck(own: 1, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1)),
+                Got(at: 1024, n: 512, c: DiskCheck(own: 0, lower: 1, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: 0))]) == 1024
+  ex first_bad([Got(at: 0, n: 1024, c: DiskCheck(own: 1, lower: 0, higher: 1, hsrc: 40, stale: 0, bad: 0, other: 0, err: false, first: 1)),
+                Got(at: 8192, n: 512, c: DiskCheck(own: 0, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 1, err: false, first: 0))]) == 8192
+  ex first_bad([Got(at: 0, n: 1024, c: DiskCheck(own: 1, lower: 0, higher: 1, hsrc: 4, stale: 0, bad: 0, other: 0, err: false, first: 1))]) == 2048
+  ex first_bad([Got(at: 512, n: 512, c: DiskCheck(own: 0, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: true, first: 0))]) == 512
+  ex first_bad([Got(at: 4096, n: 2048, c: DiskCheck(own: 2, lower: 2, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: 2))]) == 5120
+{
+  var fb = -1
+  for g in gs {
+    if not ok_check(g) and not only_higher(g) {
+      fb = lower_of(fb, g.at + max(g.c.first, 0) * 512)
+    }
+    if g.c.higher > 0 and g.c.hsrc >= 0 {
+      fb = lower_of(fb, g.c.hsrc * 512)
+    }
+  }
+  return fb
+}
+
+// the end of the highest good piece below `limit` (0 if none)
+fn good_end(gs: List[Got], limit: Int) -> Int
+  ex good_end([Got(at: 0, n: 512, c: DiskCheck(own: 1, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1)),
+               Got(at: 4096, n: 512, c: DiskCheck(own: 1, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1)),
+               Got(at: 8192, n: 512, c: DiskCheck(own: 1, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1))], 8192) == 4608
+  ex good_end([Got(at: 0, n: 512, c: DiskCheck(own: 0, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 1, err: false, first: 0))], 0) == 0
+  ex good_end([Got(at: 4096, n: 2048, c: DiskCheck(own: 2, lower: 2, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: 2))], 5120) == 5120
+  ex good_end([Got(at: 4096, n: 2048, c: DiskCheck(own: 2, lower: 2, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: 2))], 5000) == 0
+  ex good_end([Got(at: 0, n: 262144, c: DiskCheck(own: 512, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1)), Got(at: 4194304, n: 262144, c: DiskCheck(own: 0, lower: 512, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: 0))], 4194304) == 262144
+{
+  var e = 0
+  for g in gs {
+    var end = -1
+    if ok_check(g) {
+      end = g.at + g.n
+    } else if not g.c.err and g.c.first > 0 {
+      end = g.at + g.c.first * 512                   // the piece is good up to its first bad sector
+    }
+    if end > 0 and end <= limit {
+      e = max(e, end)
+    }
+  }
+  return e
+}
+
+// what the card does beyond its real end, read from the pieces at or after `fb`
+fn kind_of(gs: List[Got], fb: Int) -> Text
+  ex kind_of([Got(at: 0, n: 1024, c: DiskCheck(own: 0, lower: 2, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: 0))], 0) == "mirror"
+  ex kind_of([Got(at: 0, n: 1024, c: DiskCheck(own: 0, lower: 0, higher: 0, hsrc: -1, stale: 1, bad: 0, other: 1, err: false, first: 0))], 0) == "lost"
+  ex kind_of([Got(at: 0, n: 1024, c: DiskCheck(own: 1, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 1, other: 0, err: false, first: 1))], 0) == "damaged"
+  ex kind_of([Got(at: 0, n: 1024, c: DiskCheck(own: 0, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: true, first: 0))], 0) == "readerr"
+  ex kind_of([Got(at: 0, n: 1024, c: DiskCheck(own: 0, lower: 2, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: 0))], 4096) == ""
+{
+  var mirror = 0
+  var lost = 0
+  var damaged = 0
+  var readerr = 0
+  for g in gs {
+    if g.at >= fb {
+      if g.c.err {
+        readerr = readerr + 1
+      } else {
+        mirror = mirror + g.c.lower + g.c.higher
+        lost = lost + g.c.other + g.c.stale
+        damaged = damaged + g.c.bad
+      }
+    }
+  }
+  if mirror == 0 and lost == 0 and damaged == 0 and readerr == 0 {
+    return ""
+  }
+  if mirror >= lost and mirror >= damaged and mirror > 0 {
+    return "mirror"
+  }
+  if lost >= damaged and lost > 0 {
+    return "lost"
+  }
+  if damaged > 0 {
+    return "damaged"
+  }
+  return "readerr"
+}
+
+// ---------------------------------------------------------------------------------------- FAT32 --
+
+fn first_spc(bytes: Int) -> Int
+  ex first_spc(7900000000) == 8
+  ex first_spc(15000000000) == 16
+  ex first_spc(31000000000) == 32
+  ex first_spc(64000000000) == 64
+{
+  if bytes <= 8589934592 {
+    return 8
+  }
+  if bytes <= 17179869184 {
+    return 16
+  }
+  if bytes <= 34359738368 {
+    return 32
+  }
+  return 64
+}
+
+// one FAT32 partition from 4 MiB up to `real` (cut down to 4 MiB); its data area starts 4 MiB-aligned.
+// Clusters are made smaller until there are at least 65525 of them (fewer would read as FAT16).
+fn fat_layout(real: Int) -> Opt[Fat]
+  need real >= 0
+  ex fat_layout(7948206080) == some(Fat(start: 8192, sectors: 15515648, spc: 8, reserved: 2492, fatsz: 15138, clusters: 1935360))
+  ex fat_layout(268435456) == some(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976))
+  ex fat_layout(33554432) == none
+{
+  let end = align_down(real / 512, part_start)
+  if end <= part_start {
+    return none
+  }
+  let sectors = end - part_start
+  var spc = first_spc(sectors * 512)
+  while spc >= 1 {
+    let t2 = (256 * spc + 2) / 2
+    let fatsz = (sectors - 32 + t2 - 1) / t2
+    let pad = (part_start - (part_start + 32 + 2 * fatsz) % part_start) % part_start
+    let reserved = 32 + pad
+    let clusters = (sectors - reserved - 2 * fatsz) / spc
+    if clusters >= 65525 and fatsz * 128 >= clusters + 2 {
+      return some(Fat(start: part_start, sectors: sectors, spc: spc, reserved: reserved, fatsz: fatsz, clusters: clusters))
+    }
+    spc = spc / 2
+  }
+  return none
+}
+
+fn le(v: Int, n: Int) -> Text
+  need v >= 0 and n >= 1 and n <= 8
+  ex le(258, 2) == from_byte(2) + from_byte(1)
+  ex le(1, 4) == from_byte(1) + from_byte(0) + from_byte(0) + from_byte(0)
+  ex le(4294967295, 4) == from_byte(255) + from_byte(255) + from_byte(255) + from_byte(255)
+{
+  var t = ""
+  var x = v
+  for _i in 0..n {
+    t = t + from_byte(x % 256)
+    x = x / 256
+  }
+  return t
+}
+
+fn zeros(n: Int) -> Text
+  need n >= 0
+  ex zeros(3) == from_byte(0) + from_byte(0) + from_byte(0)
+  ex len(zeros(512)) == 512
+  ex zeros(0) == ""
+{
+  var t = ""
+  var piece = from_byte(0)
+  var left = n
+  while left > 0 {
+    if left % 2 == 1 {
+      t = t + piece
+    }
+    left = left / 2
+    if left > 0 {
+      piece = piece + piece
+    }
+  }
+  return t
+}
+
+// `t` with `b` written over it at byte `at`
+fn put(t: Text, at: Int, b: Text) -> Text
+  need at >= 0 and at + len(b) <= len(t)
+  ex put("abcdef", 2, "XY") == "abXYef"
+  ex put("abc", 0, "") == "abc"
+  ex put("abc", 2, "Z") == "abZ"
+{
+  return slice(t, 0, at) + b + slice(t, at + len(b), len(t))
+}
+
+fn bytes2(a: Int, b: Int) -> Text
+  need a >= 0 and a <= 255 and b >= 0 and b <= 255
+  ex bytes2(85, 170) == from_byte(85) + from_byte(170)
+{
+  return from_byte(a) + from_byte(b)
+}
+
+fn mbr(f: Fat, sig: Int) -> Text
+  need sig >= 0 and sig <= 4294967295
+  ex mbr(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 7) == zeros(440) + le(7, 4) + zeros(2) + from_byte(0) + from_byte(254) + bytes2(255, 255) + from_byte(12) + from_byte(254) + bytes2(255, 255) + le(8192, 4) + le(516096, 4) + zeros(48) + bytes2(85, 170)
+{
+  let chs = from_byte(254) + bytes2(255, 255)                 // "use the LBA fields"
+  let entry = from_byte(0) + chs + from_byte(12) + chs + le(f.start, 4) + le(f.sectors, 4)   // 0x0C = FAT32 (LBA)
+  var t = put(zeros(512), 440, le(sig, 4))
+  t = put(t, 446, entry)
+  return put(t, 510, bytes2(85, 170))
+}
+
+fn fat_boot(f: Fat, volid: Int) -> Text
+  need volid >= 0 and volid <= 4294967295
+  ex fat_boot(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 1) == from_byte(235) + from_byte(88) + from_byte(144) + "MSDOS5.0" + le(512, 2) + from_byte(4) + le(6180, 2) + from_byte(2) + zeros(4) + from_byte(248) + zeros(2) + le(63, 2) + le(255, 2) + le(8192, 4) + le(516096, 4) + le(1006, 4) + zeros(4) + le(2, 4) + le(1, 2) + le(6, 2) + zeros(12) + from_byte(128) + zeros(1) + from_byte(41) + le(1, 4) + "SDCARD     " + "FAT32   " + zeros(420) + bytes2(85, 170)
+{
+  var t = put(zeros(512), 0, from_byte(235) + from_byte(88) + from_byte(144))     // jump over the header
+  t = put(t, 3, "MSDOS5.0")
+  t = put(t, 11, le(512, 2))
+  t = put(t, 13, from_byte(f.spc))
+  t = put(t, 14, le(f.reserved, 2))
+  t = put(t, 16, from_byte(2))                    // two FATs
+  t = put(t, 21, from_byte(248))                  // fixed media
+  t = put(t, 24, le(63, 2) + le(255, 2))          // sectors per track, heads (nobody uses them)
+  t = put(t, 28, le(f.start, 4) + le(f.sectors, 4) + le(f.fatsz, 4))
+  t = put(t, 44, le(2, 4))                        // root folder = cluster 2
+  t = put(t, 48, le(1, 2) + le(6, 2))             // FSInfo in sector 1, backup boot in sector 6
+  t = put(t, 64, from_byte(128))
+  t = put(t, 66, from_byte(41))
+  t = put(t, 67, le(volid, 4))
+  t = put(t, 71, vol_label)
+  t = put(t, 82, "FAT32   ")
+  return put(t, 510, bytes2(85, 170))
+}
+
+fn fat_info(f: Fat) -> Text
+  ex fat_info(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976)) == "RRaA" + zeros(480) + "rrAa" + le(126975, 4) + le(3, 4) + zeros(12) + bytes2(0, 0) + bytes2(85, 170)
+{
+  var t = put(zeros(512), 0, "RRaA")
+  t = put(t, 484, "rrAa" + le(f.clusters - 1, 4) + le(3, 4))    // free clusters (root uses one), next free
+  return put(t, 508, bytes2(0, 0) + bytes2(85, 170))
+}
+
+fn fat_head() -> Text
+  ex fat_head() == le(268435448, 4) + le(268435455, 4) + le(268435455, 4) + zeros(500)
+{
+  return put(zeros(512), 0, le(268435448, 4) + le(268435455, 4) + le(268435455, 4))   // media, reserved, root = end of chain
+}
+
+fn root_dir() -> Text
+  ex root_dir() == "SDCARD     " + from_byte(8) + zeros(500)
+{
+  return put(zeros(512), 0, vol_label + from_byte(8))       // the volume label entry
+}
+
+// everything written by a repair, in order
+fn fix_plan(f: Fat, sig: Int) -> List[Op]
+  need sig >= 0 and sig <= 4294967295
+  ex len(fix_plan(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5)) == 13
+  ex fix_plan(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5)[0] == OpZero(at: 0, n: 4194304)
+  ex fix_plan(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5)[2] == OpZero(at: 8388608, n: 2048)
+  ex fix_plan(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5)[3] == OpPut(at: 4194304, data: fat_boot(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5))
+  ex fix_plan(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5)[7] == OpPut(at: 7358464, data: fat_head())
+  ex fix_plan(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5)[8] == OpPut(at: 7873536, data: fat_head())
+  ex fix_plan(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5)[9] == OpPut(at: 8388608, data: root_dir())
+  ex fix_plan(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5)[10] == OpPut(at: 0, data: mbr(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5))
+{
+  let a = f.start * 512
+  let sys_end = (f.start + f.reserved + 2 * f.fatsz + f.spc) * 512     // boot area, both FATs, the root cluster
+  var out: List[Op] = []
+  for p in pieces(0, sys_end) {
+    out.push(OpZero(at: p, n: piece_len(p, sys_end)))
+  }
+  out.push(OpPut(at: a, data: fat_boot(f, sig)))
+  out.push(OpPut(at: a + 512, data: fat_info(f)))
+  out.push(OpPut(at: a + 6 * 512, data: fat_boot(f, sig)))
+  out.push(OpPut(at: a + 7 * 512, data: fat_info(f)))
+  out.push(OpPut(at: (f.start + f.reserved) * 512, data: fat_head()))
+  out.push(OpPut(at: (f.start + f.reserved + f.fatsz) * 512, data: fat_head()))
+  out.push(OpPut(at: (f.start + f.reserved + 2 * f.fatsz) * 512, data: root_dir()))
+  out.push(OpPut(at: 0, data: mbr(f, sig)))                 // the partition table last: until then nothing is visible
+  out.push(OpFlush)
+  out.push(OpReread)
+  return out
+}
+
+// ------------------------------------------------------------------------------------- words --
+
+fn dec1(x10: Int) -> Text
+  need x10 >= 0
+  ex dec1(79) == "7.9"
+  ex dec1(320) == "32.0"
+{
+  return show(x10 / 10) + "." + show(x10 % 10)
+}
+
+// sizes as written on cards: 1 GB = 1 000 000 000 bytes
+fn human(bytes: Int) -> Text
+  need bytes >= 0
+  ex human(31914983424) == "31.9 ГБ"
+  ex human(7948206080) == "7.9 ГБ"
+  ex human(268435456) == "268 МБ"
+  ex human(1000) == "0 МБ"
+{
+  if bytes >= 1000000000 {
+    return dec1(bytes / 100000000) + " ГБ"
+  }
+  return show(bytes / 1000000) + " МБ"
+}
+
+fn speed(bytes: Int, ms: Int) -> Text
+  need bytes >= 0 and ms >= 0
+  ex speed(10485760, 1000) == "10.4 МБ/с"
+  ex speed(0, 0) == "—"
+{
+  if ms <= 0 {
+    return "—"
+  }
+  return dec1(bytes * 10 / ms / 1000) + " МБ/с"
+}
+
+fn minutes(ms: Int) -> Text
+  need ms >= 0
+  ex minutes(30000) == "меньше минуты"
+  ex minutes(600000) == "≈ 10 мин"
+  ex minutes(7500000) == "≈ 2 ч 5 мин"
+  ex minutes(86340000) == "≈ 23 ч 59 мин"
+  ex minutes(86400000) == "≈ 1 д 0 ч"
+  ex minutes(93600000) == "≈ 1 д 2 ч"
+{
+  let m = ms / 60000
+  if m < 1 {
+    return "меньше минуты"
+  }
+  if m < 60 {
+    return "≈ " + show(m) + " мин"
+  }
+  if m < 1440 {
+    return "≈ " + show(m / 60) + " ч " + show(m % 60) + " мин"
+  }
+  return "≈ " + show(m / 1440) + " д " + show((m % 1440) / 60) + " ч"
+}
+
+// why this disk must not be touched; "" = it may be
+fn refusal(d: DiskInfo, platform: Text) -> Text
+  ex refusal(DiskInfo(path: "/dev/sdb", size: 32000000000, bus: "usb", removable: true, system: false, mounts: "", name: "x"), "linux") == ""
+  ex refusal(DiskInfo(path: "/dev/sda", size: 512000000000, bus: "sata", removable: false, system: true, mounts: "/", name: "x"), "linux") == "системный диск"
+  ex refusal(DiskInfo(path: "/dev/sdc", size: 4000000000000, bus: "usb", removable: false, system: false, mounts: "", name: "x"), "linux") == "больше 2 ТБ — это не карта памяти"
+  ex refusal(DiskInfo(path: "/dev/nvme0n1", size: 512000000000, bus: "nvme", removable: false, system: false, mounts: "", name: "x"), "linux") == "внутренний диск (nvme)"
+  ex refusal(DiskInfo(path: "/dev/sdb", size: 0, bus: "usb", removable: true, system: false, mounts: "", name: "x"), "linux") == "нет карты в кардридере"
+  ex refusal(DiskInfo(path: "/dev/sdb", size: 32000000000, bus: "sd", removable: true, system: false, mounts: "/media/a", name: "x"), "linux") == "смонтирован (/media/a) — сначала отмонтируй"
+  ex refusal(DiskInfo(path: "\\\\.\\PhysicalDrive2", size: 32000000000, bus: "usb", removable: true, system: false, mounts: "E:", name: "x"), "windows") == ""
+{
+  if d.system {
+    return "системный диск"
+  }
+  if d.bus != "usb" and d.bus != "sd" and d.bus != "mmc" and d.bus != "test" {
+    return "внутренний диск (" + d.bus + ")"
+  }
+  if d.size == 0 {
+    return "нет карты в кардридере"
+  }
+  if d.size > 2000000000000 {
+    return "больше 2 ТБ — это не карта памяти"
+  }
+  if platform != "windows" and d.mounts != "" {
+    return "смонтирован (" + d.mounts + ") — сначала отмонтируй"
+  }
+  return ""
+}
+
+fn find_disk(ds: List[DiskInfo], path: Text) -> Opt[DiskInfo]
+  ex find_disk([DiskInfo(path: "a", size: 1, bus: "usb", removable: true, system: false, mounts: "", name: "")], "a") != none
+  ex find_disk([DiskInfo(path: "a", size: 1, bus: "usb", removable: true, system: false, mounts: "", name: "")], "b") == none
+{
+  for d in ds {
+    if d.path == path {
+      return some(d)
+    }
+  }
+  return none
+}
+
+fn verdict_lines(v: Verdict) -> List[Text]
+  ex verdict_lines(Verdict(path: "p", claimed: 32000000000, real: 8000000000, how: "full", kind: "mirror", fixed: false))[0] == "ПОДДЕЛКА: заявлено 32.0 ГБ, по-настоящему хранит 8.0 ГБ (25%)."
+  ex verdict_lines(Verdict(path: "p", claimed: 8000000000, real: 8000000000, how: "full", kind: "", fixed: false)) == ["Карта честная: весь заявленный объём 8.0 ГБ хранит данные."]
+  ex len(verdict_lines(Verdict(path: "p", claimed: 32000000000, real: 8000000000, how: "quick", kind: "lost", fixed: true))) == 4
+  ex verdict_lines(Verdict(path: "p", claimed: 8000000000, real: 8000000000, how: "quick", kind: "", fixed: false))[1] == "Это быстрая проверка по точкам. Полная проверит каждый сектор."
+  ex verdict_lines(Verdict(path: "p", claimed: 32000000000, real: 8000000000, how: "full", kind: "mirror", fixed: false))[1] == "Всё, что пишется дальше 8.0 ГБ, попадает поверх начала карты и портит уже записанные файлы."
+  ex verdict_lines(Verdict(path: "p", claimed: 32000000000, real: 8000000000, how: "full", kind: "damaged", fixed: false))[1] == "Дальше 8.0 ГБ данные читаются испорченными."
+  ex verdict_lines(Verdict(path: "p", claimed: 32000000000, real: 8000000000, how: "full", kind: "readerr", fixed: false))[1] == "Дальше 8.0 ГБ карта отвечает ошибкой чтения."
+  ex len(verdict_lines(Verdict(path: "p", claimed: 32000000000, real: 8000000000, how: "full", kind: "", fixed: false))) == 1
+{
+  if v.real >= v.claimed {
+    var ok = ["Карта честная: весь заявленный объём " + human(v.claimed) + " хранит данные."]
+    if v.how == "quick" {
+      ok.push("Это быстрая проверка по точкам. Полная проверит каждый сектор.")
+    }
+    return ok
+  }
+  var out = ["ПОДДЕЛКА: заявлено " + human(v.claimed) + ", по-настоящему хранит " + human(v.real) + " (" + show(v.real * 100 / v.claimed) + "%)."]
+  match v.kind {
+    "mirror" => { out.push("Всё, что пишется дальше " + human(v.real) + ", попадает поверх начала карты и портит уже записанные файлы.") }
+    "lost" => { out.push("Всё, что пишется дальше " + human(v.real) + ", пропадает: при чтении там пусто.") }
+    "damaged" => { out.push("Дальше " + human(v.real) + " данные читаются испорченными.") }
+    "readerr" => { out.push("Дальше " + human(v.real) + " карта отвечает ошибкой чтения.") }
+    else => { }
+  }
+  if v.how == "quick" {
+    out.push("Это быстрая проверка по точкам. «Починить» перед разметкой проверит каждый сектор найденного объёма.")
+  }
+  if v.fixed {
+    out.push("ПОЧИНЕНА: создан один раздел FAT32 «SDCARD» на " + human(v.real) + ". Карта продолжит показывать " + human(v.claimed) + " как устройство, но файлы больше не попадут за настоящий конец.")
+  }
+  return out
+}
+
+fn stage_name(s: Stage) -> Text
+  ex stage_name(SQuick) == "Быстрая проверка: пишу метки по всей карте"
+  ex stage_name(SIdle) == ""
+  ex stage_name(SRefine(lo: 0, hi: 1)) == "Быстрая проверка: уточняю, где кончается настоящая память"
+  ex stage_name(SFull(upto: 8000000000)) == "Полная проверка 8.0 ГБ: пишу с конца, потом читаю с начала"
+  ex stage_name(SFix(real: 1)) == "Ремонт: пишу таблицу разделов и FAT32"
+{
+  match s {
+    SIdle => { return "" }
+    SQuick => { return "Быстрая проверка: пишу метки по всей карте" }
+    SRefine => { return "Быстрая проверка: уточняю, где кончается настоящая память" }
+    SFull(upto) => { return "Полная проверка " + human(upto) + ": пишу с конца, потом читаю с начала" }
+    SFix => { return "Ремонт: пишу таблицу разделов и FAT32" }
+    SWipe => { return "Стираю нулями" }
+  }
+}
+
+// --------------------------------------------------------------------------------------- model --
+
+fn start(platform: Text, admin: Bool, ds: List[DiskInfo]) -> Model
+  ex start("linux", true, []).stage == SIdle
+  ex start("linux", true, []).sel == ""
+{
+  return Model(platform: platform, admin: admin, disks: ds, sel: "", ask: 0, want: "", stage: SIdle, plan: [], pos: 0,
+               seed: 0, got: [], fixing: false, kind: "", total: 0, done: 0, wbytes: 0, wms: 0, rbytes: 0, rms: 0,
+               started: 0, known: none, msg: "")
+}
+
+fn busy(m: Model) -> Bool
+  ex busy(start("linux", true, [])) == false
+  ex busy(start("linux", true, []) with { stage: SWipe }) == true
+{
+  return m.stage != SIdle
+}
+
+fn sel_disk(m: Model) -> Opt[DiskInfo]
+  ex sel_disk(start("linux", true, [])) == none
+{
+  return find_disk(m.disks, m.sel)
+}
+
+fn known_here(m: Model) -> Opt[Verdict]
+  ex known_here(start("linux", true, [])) == none
+  ex known_here(start("linux", true, []) with { sel: "a", known: some(Verdict(path: "a", claimed: 1, real: 1, how: "quick", kind: "", fixed: false)) }) != none
+  ex known_here(start("linux", true, []) with { sel: "b", known: some(Verdict(path: "a", claimed: 1, real: 1, how: "quick", kind: "", fixed: false)) }) == none
+{
+  match m.known {
+    some(v) => {
+      if v.path == m.sel {
+        return some(v)
+      }
+      return none
+    }
+    none => { return none }
+  }
+}
+
+// begin a stage with its plan
+fn begin(m: Model, s: Stage, plan: List[Op]) -> Model
+  ex begin(start("linux", true, []), SWipe, [OpFlush]).pos == 0
+  ex begin(start("linux", true, []), SWipe, [OpZero(at: 0, n: 512)]).total == 512
+{
+  return m with { stage: s, plan: plan, pos: 0, got: [], total: plan_bytes(plan), done: 0 }
+}
+
+fn idle(m: Model, msg: Text) -> Model
+  ex idle(start("linux", true, []) with { stage: SWipe, plan: [OpFlush] }, "x").stage == SIdle
+  ex idle(start("linux", true, []) with { stage: SWipe, plan: [OpFlush] }, "x").plan == []
+{
+  return m with { stage: SIdle, plan: [], pos: 0, got: [], fixing: false, msg: msg }
+}
+
+fn claimed(m: Model) -> Int
+  ex claimed(start("linux", true, [])) == 0
+{
+  match sel_disk(m) {
+    some(d) => { return d.size }
+    none => { return 0 }
+  }
+}
+
+// a confirmed action starts here; `now` gives the run its own seed
+fn launch(m: Model, act: Int, now: Int) -> Model
+  ex launch(start("linux", true, []), 1, 5).msg == "Сначала выбери карту."
+  ex launch(start("linux", true, [DiskInfo(path: "a", size: 8388608, bus: "usb", removable: true, system: false, mounts: "", name: "")]) with { sel: "a" }, 2, 5).stage == SFull(upto: 8388608)
+  ex launch(start("linux", true, [DiskInfo(path: "a", size: 8388608, bus: "usb", removable: true, system: false, mounts: "", name: "")]) with { sel: "a" }, 4, 5).stage == SWipe
+  ex launch(start("linux", true, [DiskInfo(path: "a", size: 8388608, bus: "usb", removable: true, system: false, mounts: "", name: "")]) with { sel: "a" } with { known: some(Verdict(path: "a", claimed: 8388608, real: 4194304, how: "quick", kind: "mirror", fixed: false)) }, 4, 5).total == 4194304
+  ex launch(start("linux", true, [DiskInfo(path: "a", size: 8388608, bus: "usb", removable: true, system: false, mounts: "", name: "")]) with { sel: "a" } with { known: some(Verdict(path: "a", claimed: 8388608, real: 4194304, how: "quick", kind: "mirror", fixed: false)) }, 3, 5).stage == SFull(upto: 4194304)
+  ex launch(start("linux", true, [DiskInfo(path: "a", size: 8388608, bus: "usb", removable: true, system: false, mounts: "", name: "")]) with { sel: "a" } with { known: some(Verdict(path: "a", claimed: 8388608, real: 4194304, how: "full", kind: "mirror", fixed: false)) }, 3, 5).msg == "Настоящей памяти слишком мало для раздела FAT32 (1 МБ ≈ 4)."
+  ex launch(start("linux", true, [DiskInfo(path: "a", size: 8388608, bus: "usb", removable: true, system: false, mounts: "", name: "")]) with { sel: "a" }, 7, 5).stage == SIdle
+  ex launch(start("linux", true, []) with { sel: "/dev/x" }, 1, 5).msg == "Такого диска сейчас нет в списке (карту вынули?): /dev/x"
+  ex launch(start("linux", true, [DiskInfo(path: "a", size: 8388608, bus: "usb", removable: true, system: false, mounts: "", name: "")]) with { sel: "a" }, 1, 5).stage == SQuick
+  ex launch(start("linux", true, [DiskInfo(path: "a", size: 8388608, bus: "usb", removable: true, system: false, mounts: "", name: "")]) with { sel: "a" }, 3, 5).fixing == true
+  ex launch(start("linux", true, [DiskInfo(path: "a", size: 8388608, bus: "sata", removable: false, system: false, mounts: "", name: "")]) with { sel: "a" }, 1, 5).msg == "Нельзя: внутренний диск (sata)"
+{
+  match sel_disk(m) {
+    none => {
+      if m.sel != "" {
+        return m with { ask: 0, msg: "Такого диска сейчас нет в списке (карту вынули?): " + m.sel }
+      }
+      return m with { ask: 0, msg: "Сначала выбери карту." }
+    }
+    some(d) => {
+      let why = refusal(d, m.platform)
+      if why != "" {
+        return m with { ask: 0, msg: "Нельзя: " + why }
+      }
+      let fresh = m with { ask: 0, msg: "", seed: now, started: now, wbytes: 0, wms: 0, rbytes: 0, rms: 0, kind: "", fixing: act == 3 }
+      match act {
+        1 => { return begin(fresh, SQuick, quick_plan(d.size)) }
+        2 => { return begin(fresh, SFull(upto: d.size), full_plan(d.size)) }
+        3 => {
+          match known_here(m) {
+            some(v) => {
+              if v.how == "full" {
+                return fix_or_fail(fresh, v.real, now)
+              }
+              return begin(fresh, SFull(upto: v.real), full_plan(v.real))
+            }
+            none => { return begin(fresh, SQuick, quick_plan(d.size)) }
+          }
+        }
+        4 => {
+          var upto = d.size
+          match known_here(m) {
+            some(v) => { upto = v.real }
+            none => { }
+          }
+          return begin(fresh, SWipe, wipe_plan(upto))
+        }
+        else => { return fresh with { fixing: false } }
+      }
+    }
+  }
+}
+
+fn fix_or_fail(m: Model, real: Int, now: Int) -> Model
+  ex fix_or_fail(start("linux", true, []), 1000, 1).msg == "Настоящей памяти слишком мало для раздела FAT32 (1 МБ ≈ 0)."
+  ex fix_or_fail(start("linux", true, []), 268435456, 1).stage == SFix(real: 268435456)
+{
+  match fat_layout(real) {
+    some(f) => { return begin(m, SFix(real: real), fix_plan(f, now % 4294967296)) }
+    none => { return idle(m, "Настоящей памяти слишком мало для раздела FAT32 (1 МБ ≈ " + show(real / mib) + ").") }
+  }
+}
+
+fn verdict(m: Model, real: Int, how: Text) -> Verdict
+  ex verdict(start("linux", true, []) with { sel: "a", kind: "lost" }, 5, "quick") == Verdict(path: "a", claimed: 0, real: 5, how: "quick", kind: "lost", fixed: false)
+{
+  return Verdict(path: m.sel, claimed: claimed(m), real: real, how: how, kind: m.kind, fixed: false)
+}
+
+// the quick test ends with `real`: then idle, or (repair) the full test of that much
+fn quick_done(m: Model, real: Int) -> Model
+  ex quick_done(start("linux", true, []) with { sel: "a", stage: SQuick }, 4194304).stage == SIdle
+  ex quick_done(start("linux", true, []) with { sel: "a", stage: SQuick, fixing: true }, 4194304).stage == SFull(upto: 4194304)
+  ex quick_done(start("linux", true, []) with { sel: "a", stage: SQuick, fixing: true }, 0).msg == "На карте не нашлось ни одного места, которое хранит данные."
+{
+  let v = verdict(m, real, "quick")
+  let m2 = m with { known: some(v) }
+  if real <= 0 {
+    return idle(m2, "На карте не нашлось ни одного места, которое хранит данные.")
+  }
+  if m.fixing {
+    return begin(m2, SFull(upto: real), full_plan(real)) with { fixing: true }
+  }
+  return idle(m2, "")
+}
+
+// a stage's plan has run out: judge it and decide what comes next
+fn advance(m: Model, now: Int) -> Model
+  ex advance(start("linux", true, []) with { stage: SWipe }, 1).msg == "Стёрто нулями."
+  ex advance(start("linux", true, []) with { stage: SRefine(lo: 0, hi: 1048576), got: [Got(at: 0, n: 512, c: DiskCheck(own: 1, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1)), Got(at: 0, n: 512, c: DiskCheck(own: 1, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1))] }, 1).stage == SRefine(lo: 786432, hi: 1048576)
+  ex advance(start("linux", true, []) with { stage: SRefine(lo: 0, hi: 393216), got: [Got(at: 0, n: 512, c: DiskCheck(own: 1, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1)), Got(at: 0, n: 512, c: DiskCheck(own: 1, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1))] }, 1).stage == SIdle
+  ex advance(start("linux", true, []) with { sel: "a", stage: SRefine(lo: 0, hi: 393216), got: [Got(at: 0, n: 512, c: DiskCheck(own: 1, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1)), Got(at: 0, n: 512, c: DiskCheck(own: 1, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1))] }, 1).known == some(Verdict(path: "a", claimed: 0, real: 262144, how: "quick", kind: "", fixed: false))
+  ex advance(start("linux", true, []) with { sel: "a", kind: "mirror", stage: SFull(upto: 512), got: [Got(at: 0, n: 512, c: DiskCheck(own: 1, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1))] }, 1).known == some(Verdict(path: "a", claimed: 0, real: 512, how: "full", kind: "mirror", fixed: false))
+  ex advance(start("linux", true, [DiskInfo(path: "a", size: 8388608, bus: "usb", removable: true, system: false, mounts: "", name: "")]) with { sel: "a" } with { stage: SQuick, got: [Got(at: 0, n: 262144, c: DiskCheck(own: 512, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1)), Got(at: 4194304, n: 262144, c: DiskCheck(own: 0, lower: 512, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: 0))] }, 1).stage == SRefine(lo: 262144, hi: 4194304)
+  ex advance(start("linux", true, [DiskInfo(path: "a", size: 8388608, bus: "usb", removable: true, system: false, mounts: "", name: "")]) with { sel: "a" } with { stage: SQuick, got: [Got(at: 0, n: 262144, c: DiskCheck(own: 512, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1)), Got(at: 4194304, n: 262144, c: DiskCheck(own: 512, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1))] }, 1).known == some(Verdict(path: "a", claimed: 8388608, real: 8388608, how: "quick", kind: "", fixed: false))
+  ex advance(start("linux", true, [DiskInfo(path: "a", size: 8388608, bus: "usb", removable: true, system: false, mounts: "", name: "")]) with { sel: "a" } with { stage: SFix(real: 4194304), known: some(Verdict(path: "a", claimed: 8388608, real: 4194304, how: "full", kind: "mirror", fixed: false)) }, 1).known == some(Verdict(path: "a", claimed: 8388608, real: 4194304, how: "full", kind: "mirror", fixed: true))
+  ex advance(start("linux", true, [DiskInfo(path: "a", size: 8388608, bus: "usb", removable: true, system: false, mounts: "", name: "")]) with { sel: "a" } with { stage: SFull(upto: 8388608), fixing: true, got: [Got(at: 0, n: 4194304, c: DiskCheck(own: 8192, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1)), Got(at: 4194304, n: 4194304, c: DiskCheck(own: 0, lower: 8192, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: 0))] }, 1).msg == "Настоящей памяти слишком мало для раздела FAT32 (1 МБ ≈ 4)."
+{
+  match m.stage {
+    SIdle => { return m }
+    SWipe => { return idle(m, "Стёрто нулями.") }
+    SFix(real) => {
+      match m.known {
+        some(v) => { return idle(m with { known: some(v with { real: real, fixed: true }) }, "Готово. Вынь и вставь карту заново, если система её не увидела.") }
+        none => { return idle(m, "Готово.") }
+      }
+    }
+    SQuick => {
+      let fb = first_bad(m.got)
+      if fb < 0 {
+        return quick_done(m, claimed(m))
+      }
+      let lo = good_end(m.got, fb)
+      let m2 = m with { kind: kind_of(m.got, fb) }
+      if fb - lo < probe_blk {
+        return quick_done(m2, lo)
+      }
+      return begin(m2, SRefine(lo: lo, hi: fb), refine_plan(lo, fb)) with { fixing: m.fixing }
+    }
+    SRefine(lo, hi) => {
+      let mid = refine_mid(lo, hi)
+      var good = len(m.got) == 2
+      for g in m.got {
+        if not ok_check(g) {
+          good = false
+        }
+      }
+      var nlo = lo
+      var nhi = mid
+      if good {
+        nlo = mid + min(probe_blk, hi - mid)
+        nhi = hi
+      }
+      if nhi - nlo < probe_blk {
+        return quick_done(m, nlo)
+      }
+      return begin(m, SRefine(lo: nlo, hi: nhi), refine_plan(nlo, nhi)) with { fixing: m.fixing }
+    }
+    SFull(upto) => {
+      let fb = first_bad(m.got)
+      var real = upto
+      var kind = m.kind                                 // a repair keeps what its quick test saw beyond
+      if fb >= 0 {
+        real = good_end(m.got, fb)
+        kind = kind_of(m.got, fb)
+      }
+      let m2 = m with { kind: kind, known: some(verdict(m with { kind: kind }, real, "full")) }
+      if m.fixing {
+        return fix_or_fail(m2, real, now)
+      }
+      return idle(m2, "")
+    }
+  }
+}
+
+// one operation has run: count it, keep what it read
+fn after_op(m: Model, o: Op, r: Res, ms: Int) -> Model
+  ex after_op(start("linux", true, []) with { stage: SWipe, plan: [OpZero(at: 0, n: 512)] }, OpZero(at: 0, n: 512), ROk, 3).wbytes == 512
+  ex after_op(start("linux", true, []) with { stage: SWipe, plan: [OpZero(at: 0, n: 512)] }, OpZero(at: 0, n: 512), RFail(why: "x"), 3).stage == SIdle
+  ex len(after_op(start("linux", true, []) with { stage: SQuick, plan: [OpFill(at: 0, n: 512)] }, OpFill(at: 0, n: 512), RFail(why: "x"), 3).got) == 1
+  ex len(after_op(start("linux", true, []) with { stage: SQuick, plan: [OpCheck(at: 0, n: 512)] }, OpCheck(at: 0, n: 512), RChecked(c: DiskCheck(own: 1, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1)), 3).got) == 1
+{
+  let m2 = m with { pos: m.pos + 1, done: m.done + op_bytes(o) }
+  match r {
+    RChecked(c) => {
+      var gs = m2.got
+      match o {
+        OpCheck(at, n) => { gs.push(Got(at: at, n: n, c: c)) }
+        OpFill, OpZero, OpPut, OpFlush, OpReread => { }
+      }
+      return m2 with { got: gs, rbytes: m.rbytes + op_bytes(o), rms: m.rms + ms }
+    }
+    ROk => {
+      match o {
+        OpFill, OpZero, OpPut => { return m2 with { wbytes: m.wbytes + op_bytes(o), wms: m.wms + ms } }
+        OpCheck, OpFlush, OpReread => { return m2 }
+      }
+    }
+    RFail(why) => {
+      match o {
+        OpFill(at, n) => {                           // a write the card refused: that place is bad, go on
+          var gs2 = m2.got
+          gs2.push(Got(at: at, n: n, c: DiskCheck(own: 0, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: true, first: 0)))
+          return m2 with { got: gs2 }
+        }
+        OpFlush, OpReread, OpCheck => { return m2 }
+        OpZero, OpPut => { return idle(m2, "Запись не удалась: " + why) }
+      }
+    }
+  }
+}
+
+fn update(m: Model, ev: UiEv, now: Int) -> Model
+  ex update(start("linux", true, []), UiClick(id: "act", arg: 2), 1).ask == 2
+  ex update(start("linux", true, []) with { ask: 9 }, UiClick(id: "yes", arg: 0), 1).msg == "Сначала выбери карту."
+  ex update(start("linux", true, []), UiClick(id: "elevate", arg: 0), 1).want == "elevate"
+  ex update(start("linux", true, []), UiTick, 1) == start("linux", true, [])
+  ex update(start("linux", true, []) with { ask: 2 }, UiClick(id: "no", arg: 0), 1).ask == 0
+  ex update(start("linux", true, []), UiClick(id: "refresh", arg: 0), 1).want == "refresh"
+  ex update(start("linux", true, [DiskInfo(path: "a", size: 1, bus: "usb", removable: true, system: false, mounts: "", name: "")]), UiClick(id: "pick", arg: 0), 1).sel == "a"
+  ex update(start("linux", true, [DiskInfo(path: "a", size: 1, bus: "usb", removable: true, system: false, mounts: "", name: "")]), UiClick(id: "pick", arg: 5), 1).sel == ""
+  ex update(start("linux", true, []) with { stage: SWipe }, UiClick(id: "stop", arg: 0), 1).stage == SIdle
+  ex update(start("linux", true, []) with { stage: SWipe }, UiClick(id: "act", arg: 1), 1).ask == 0
+{
+  match ev {
+    UiClick(id, arg) => {
+      match id {
+        "stop" => {
+          if busy(m) {
+            return idle(m, "Остановлено. То, что было на карте, уже частично перезаписано.")
+          }
+          return m
+        }
+        "elevate" => { return m with { want: "elevate" } }
+        else => { }
+      }
+      if busy(m) {
+        return m
+      }
+      match id {
+        "refresh" => { return m with { want: "refresh", msg: "" } }
+        "pick" => {
+          if arg >= 0 and arg < len(m.disks) {
+            return m with { sel: m.disks[arg].path, ask: 0, msg: "" }
+          }
+          return m
+        }
+        "act" => { return m with { ask: arg, msg: "" } }
+        "no" => { return m with { ask: 0 } }
+        "yes" => { return launch(m, m.ask, now) }
+        else => { return m }
+      }
+    }
+    UiTick, UiOpened, UiClosed, UiChange => { return m }
+  }
+}
+
+// ----------------------------------------------------------------------------------------- view --
+
+fn act_name(a: Int) -> Text
+  ex act_name(1) == "быструю проверку"
+  ex act_name(2) == "полную проверку"
+  ex act_name(3) == "ремонт"
+  ex act_name(4) == "стирание нулями"
+  ex act_name(9) == "?"
+{
+  match a {
+    1 => { return "быструю проверку" }
+    2 => { return "полную проверку" }
+    3 => { return "ремонт" }
+    4 => { return "стирание нулями" }
+    else => { return "?" }
+  }
+}
+
+fn drive_rows(m: Model) -> List[UiNode]
+  ex drive_rows(start("linux", true, [])) == []
+  ex len(drive_rows(start("linux", true, [DiskInfo(path: "a", size: 1, bus: "usb", removable: true, system: false, mounts: "", name: "")]))) == 1
+{
+  var rows: List[UiNode] = []
+  var i = 0
+  for d in m.disks {
+    let why = refusal(d, m.platform)
+    var pick = UiText(text: why)
+    if why == "" {
+      var label = "Выбрать"
+      if d.path == m.sel {
+        label = "✔ выбрана"
+      }
+      pick = UiButton(id: "pick", arg: i, label: label)
+    }
+    rows.push(UiRow(kids: [UiText(text: d.name), UiText(text: d.path), UiText(text: human(d.size)), UiText(text: d.bus), UiText(text: d.mounts), pick]))
+    i = i + 1
+  }
+  return rows
+}
+
+fn progress_box(m: Model, now: Int) -> UiNode
+  ex progress_box(start("linux", true, []) with { stage: SWipe, total: 100, done: 50, started: 0 }, 1000) == UiBox(title: "Идёт работа", kids: [UiText(text: "Стираю нулями"), UiProgress(value: 50, total: 100), UiText(text: "запись — · чтение — · осталось меньше минуты"), UiText(text: ""), UiButton(id: "stop", arg: 0, label: "Остановить")])
+  ex progress_box(start("linux", true, []) with { stage: SWipe, plan: [OpCheck(at: 805306368, n: 262144)], total: 100, done: 50, started: 0 }, 1000) != progress_box(start("linux", true, []) with { stage: SWipe, total: 100, done: 50, started: 0 }, 1000)
+{
+  var eta = "—"
+  if m.done > 0 {
+    eta = minutes((now - m.started) * (m.total - m.done) / m.done)
+  }
+  var now_doing = ""
+  if m.pos < len(m.plan) {
+    now_doing = "сейчас: " + op_human(m.plan[m.pos])
+  }
+  return UiBox(title: "Идёт работа", kids: [UiText(text: stage_name(m.stage)), UiProgress(value: m.done, total: max(m.total, 1)),
+    UiText(text: "запись " + speed(m.wbytes, m.wms) + " · чтение " + speed(m.rbytes, m.rms) + " · осталось " + eta),
+    UiText(text: now_doing),
+    UiButton(id: "stop", arg: 0, label: "Остановить")])
+}
+
+fn card_box(m: Model, d: DiskInfo, now: Int) -> UiNode
+  ex card_box(start("linux", true, []), DiskInfo(path: "a", size: 1, bus: "usb", removable: true, system: false, mounts: "", name: "N"), 0) != UiText(text: "")
+{
+  var kids: List[UiNode] = [UiText(text: d.name + " · " + d.path + " · заявлено " + human(d.size))]
+  if busy(m) {
+    kids.push(progress_box(m, now))
+  } else if m.ask != 0 {
+    var where = ""
+    if d.mounts != "" {
+      where = " (" + d.mounts + ")"
+    }
+    kids.push(UiBox(title: "Подтверди", kids: [
+      UiText(text: "Запустить " + act_name(m.ask) + "? ВСЁ, что сейчас лежит на «" + d.name + "»" + where + ", будет уничтожено."),
+      UiRow(kids: [UiButton(id: "yes", arg: 0, label: "Да, уничтожить и начать"), UiButton(id: "no", arg: 0, label: "Отмена")])]))
+  } else {
+    kids.push(UiRow(kids: [UiButton(id: "act", arg: 1, label: "Быстрая проверка (~1 мин)"),
+                           UiButton(id: "act", arg: 2, label: "Полная проверка"),
+                           UiButton(id: "act", arg: 3, label: "Починить"),
+                           UiButton(id: "act", arg: 4, label: "Стереть нулями")]))
+  }
+  match known_here(m) {
+    some(v) => {
+      var lines: List[UiNode] = []
+      for t in verdict_lines(v) {
+        lines.push(UiText(text: t))
+      }
+      if m.wms > 0 or m.rms > 0 {
+        lines.push(UiText(text: "Скорость: запись " + speed(m.wbytes, m.wms) + ", чтение " + speed(m.rbytes, m.rms) + "."))
+      }
+      kids.push(UiBox(title: "Результат", kids: lines))
+    }
+    none => { }
+  }
+  return UiBox(title: "Карта", kids: kids)
+}
+
+fn view(m: Model, now: Int) -> UiNode
+  ex view(start("linux", true, []), 0) != UiText(text: "")
+{
+  var kids: List[UiNode] = [UiHeading(text: "Проверка и ремонт карт памяти")]
+  if not m.admin {
+    if m.platform == "windows" {
+      kids.push(UiBox(title: "Нужны права администратора", kids: [UiText(text: "Без них Windows не даёт писать на карту напрямую."),
+        UiButton(id: "elevate", arg: 0, label: "Перезапустить от администратора")]))
+    } else {
+      kids.push(UiText(text: "Нужен root: запусти через sudo."))
+    }
+  }
+  var dk: List[UiNode] = [UiTable(head: ["Устройство", "Путь", "Заявлено", "Шина", "Где видно", ""], rows: drive_rows(m))]
+  if not busy(m) {
+    dk.push(UiButton(id: "refresh", arg: 0, label: "Обновить список (вставил другую карту)"))
+  }
+  kids.push(UiBox(title: "Диски", kids: dk))
+  match sel_disk(m) {
+    some(d) => { kids.push(card_box(m, d, now)) }
+    none => { kids.push(UiText(text: "Выбери карту в списке. Системный и внутренние диски программа не трогает.")) }
+  }
+  if m.msg != "" {
+    kids.push(UiText(text: m.msg))
+  }
+  kids.push(UiText(text: "Подробный журнал работы: файл " + log_name + " рядом с программой."))
+  kids.push(UiBox(title: "Как это работает", kids: [
+    UiText(text: "Быстрая проверка пишет метки в ~64 точки от конца карты к началу и читает их обратно: поддельная карта отдаёт вместо верхних меток нижние или пустоту. Потом делением пополам находит границу с точностью до 256 КБ."),
+    UiText(text: "Полная проверка делает то же для каждого сектора. Долго: столько, сколько карта пишет и читает весь объём."),
+    UiText(text: "Починить: проверка → полная проверка найденного объёма → новая таблица разделов с одним разделом FAT32 ровно на настоящую память. Контроллер карты продолжит врать про объём (это меняет только заводская программа), но файлы туда больше не попадут."),
+    UiText(text: "Стереть нулями: запись нулей по настоящему объёму — то, что можно сделать вместо «низкоуровневого форматирования» через кардридер.")]))
+  return UiCol(kids: kids)
+}
+
+// the module speaks English; the person reads Russian
+fn ru_error(t: Text) -> Text
+  ex ru_error("access denied (run as administrator) (code 5)") == "нет прав — запусти от имени администратора (code 5)"
+  ex ru_error("the card is in use by another program (close its windows and files) (code 5)") == "карту держит другая программа — закрой её окна и файлы на карте (code 5)"
+  ex ru_error("something new (code 1)") == "something new (code 1)"
+{
+  let known = [["access denied (run as administrator)", "нет прав — запусти от имени администратора"],
+               ["access denied (run with sudo)", "нет прав — запусти через sudo"],
+               ["the card is in use by another program (close its windows and files)", "карту держит другая программа — закрой её окна и файлы на карте"],
+               ["the disk is busy (mounted?)", "диск занят (смонтирован?)"],
+               ["no card in the reader (size 0)", "в кардридере нет карты"],
+               ["cannot open the disk", "диск не открылся"],
+               ["write failed", "ошибка записи"],
+               ["read failed", "ошибка чтения"],
+               ["the card did not answer a read in 30 s", "карта не ответила на чтение за 30 с"],
+               ["the card did not finish a write in 30 s", "карта не закончила запись за 30 с"],
+               ["sector size is not 512", "размер сектора не 512 — это не обычная карта"]]
+  for k in known {
+    if starts_with(t, k[0]) {
+      return k[1] + slice(t, len(k[0]), len(t))
+    }
+  }
+  return t
+}
+
+// ------------------------------------------------------------------------------------------ log --
+
+fn op_line(o: Op) -> Text
+  ex op_line(OpFill(at: 4194304, n: 262144)) == "→ запись меток 4194304 +262144"
+  ex op_line(OpCheck(at: 0, n: 512)) == "→ чтение 0 +512"
+  ex op_line(OpZero(at: 512, n: 1024)) == "→ нули 512 +1024"
+  ex op_line(OpPut(at: 0, data: "ab")) == "→ запись разметки 0 +2"
+  ex op_line(OpFlush) == "→ сброс буфера карты"
+  ex op_line(OpReread) == "→ перечитать таблицу разделов"
+{
+  match o {
+    OpFill(at, n) => { return "→ запись меток " + show(at) + " +" + show(n) }
+    OpCheck(at, n) => { return "→ чтение " + show(at) + " +" + show(n) }
+    OpZero(at, n) => { return "→ нули " + show(at) + " +" + show(n) }
+    OpPut(at, data) => { return "→ запись разметки " + show(at) + " +" + show(len(data)) }
+    OpFlush => { return "→ сброс буфера карты" }
+    OpReread => { return "→ перечитать таблицу разделов" }
+  }
+}
+
+// what the card is doing right now, for a person
+fn op_human(o: Op) -> Text
+  ex op_human(OpCheck(at: 805306368, n: 262144)) == "читаю метки на 805 МБ"
+  ex op_human(OpFill(at: 0, n: 4194304)) == "пишу метки на 0 МБ"
+  ex op_human(OpZero(at: 2000000000, n: 512)) == "пишу нули на 2.0 ГБ"
+  ex op_human(OpPut(at: 0, data: "x")) == "пишу таблицу разделов и FAT32"
+  ex op_human(OpFlush) == "жду, пока карта допишет свой буфер"
+  ex op_human(OpReread) == "прошу систему перечитать карту"
+{
+  match o {
+    OpFill(at) => { return "пишу метки на " + human(at) }
+    OpCheck(at) => { return "читаю метки на " + human(at) }
+    OpZero(at) => { return "пишу нули на " + human(at) }
+    OpPut => { return "пишу таблицу разделов и FAT32" }
+    OpFlush => { return "жду, пока карта допишет свой буфер" }
+    OpReread => { return "прошу систему перечитать карту" }
+  }
+}
+
+fn res_line(r: Res, ms: Int) -> Text
+  ex res_line(ROk, 12) == "← ok 12 мс"
+  ex res_line(RFail(why: "ошибка записи (code 1117)"), 30000) == "← ОШИБКА 30000 мс: ошибка записи (code 1117)"
+  ex res_line(RChecked(c: DiskCheck(own: 1, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1)), 5) == "← 5 мс свои=1"
+  ex res_line(RChecked(c: DiskCheck(own: 0, lower: 2, higher: 1, hsrc: 77, stale: 3, bad: 4, other: 5, err: true, first: 0)), 5) == "← 5 мс свои=0 снизу=2 сверху=1(с 77) старые=3 битые=4 пусто=5 ОШИБКА-ЧТЕНИЯ первый-чужой=0"
+{
+  match r {
+    ROk => { return "← ok " + show(ms) + " мс" }
+    RFail(why) => { return "← ОШИБКА " + show(ms) + " мс: " + why }
+    RChecked(c) => {
+      var t = "← " + show(ms) + " мс свои=" + show(c.own)
+      if c.lower > 0 {
+        t = t + " снизу=" + show(c.lower)
+      }
+      if c.higher > 0 {
+        t = t + " сверху=" + show(c.higher) + "(с " + show(c.hsrc) + ")"
+      }
+      if c.stale > 0 {
+        t = t + " старые=" + show(c.stale)
+      }
+      if c.bad > 0 {
+        t = t + " битые=" + show(c.bad)
+      }
+      if c.other > 0 {
+        t = t + " пусто=" + show(c.other)
+      }
+      if c.err {
+        t = t + " ОШИБКА-ЧТЕНИЯ"
+      }
+      if c.first >= 0 {
+        t = t + " первый-чужой=" + show(c.first)
+      }
+      return t
+    }
+  }
+}
+
+fn stamp(ms: Int) -> Text
+  need ms >= 0
+  ex stamp(0) == "[0.000]"
+  ex stamp(61234) == "[61.234]"
+  ex stamp(5) == "[0.005]"
+{
+  var frac = show(ms % 1000)
+  while len(frac) < 3 {
+    frac = "0" + frac
+  }
+  return "[" + show(ms / 1000) + "." + frac + "]"
+}
+
+fn drive_text(d: DiskInfo, platform: Text) -> Text
+  ex drive_text(DiskInfo(path: "p", size: 5, bus: "usb", removable: true, system: false, mounts: "E:", name: "N"), "windows") == "p size=5 bus=usb removable=true system=false mounts=E: name=N refusal="
+{
+  return d.path + " size=" + show(d.size) + " bus=" + d.bus + " removable=" + show(d.removable) + " system=" + show(d.system) +
+         " mounts=" + d.mounts + " name=" + d.name + " refusal=" + refusal(d, platform)
+}
+
+// one line into the log file and nowhere else; `t0` = when the program started
+fn logw(t0: Int, t: Text) uses fs_write, clock {
+  let _ok = files_append(log_name, stamp(max(now_ms() - t0, 0)) + " " + t + "\n")
+}
+
+// what changed in the model that is worth a line: stage, message, verdict
+fn log_changes(t0: Int, a: Model, b: Model) uses fs_write, clock {
+  if stage_name(a.stage) != stage_name(b.stage) or (a.stage != b.stage and b.stage == SIdle) {
+    logw(t0, "стадия: " + stage_name(b.stage) + " (" + show(b.stage) + ") операций " + show(len(b.plan)) + ", байт " + show(b.total))
+  }
+  if a.msg != b.msg and b.msg != "" {
+    logw(t0, "сообщение: " + b.msg)
+  }
+  if a.known != b.known {
+    logw(t0, "итог: " + show(b.known))
+  }
+}
+
+// ------------------------------------------------------------------------------------------ shell --
+
+fn run_op(h: Int, o: Op, seed: Int) -> Res uses disk {
+  match o {
+    OpFill(at, n) => {
+      if disk_fill(h, at, n, seed) {
+        return ROk
+      }
+      return RFail(why: ru_error(disk_error()))
+    }
+    OpZero(at, n) => {
+      if disk_zero(h, at, n) {
+        return ROk
+      }
+      return RFail(why: ru_error(disk_error()))
+    }
+    OpPut(at, data) => {
+      if disk_write(h, at, data) {
+        return ROk
+      }
+      return RFail(why: ru_error(disk_error()))
+    }
+    OpCheck(at, n) => { return RChecked(c: disk_check(h, at, n, seed)) }
+    OpFlush => {
+      if disk_flush(h) {
+        return ROk
+      }
+      return RFail(why: ru_error(disk_error()))
+    }
+    OpReread => {
+      if disk_reread(h) {
+        return ROk
+      }
+      return RFail(why: ru_error(disk_error()))
+    }
+  }
+}
+
+fn act_code(t: Text) -> Int
+  ex act_code("quick") == 1
+  ex act_code("full") == 2
+  ex act_code("fix") == 3
+  ex act_code("wipe") == 4
+  ex act_code("x") == 0
+{
+  match t {
+    "quick" => { return 1 }
+    "full" => { return 2 }
+    "fix" => { return 3 }
+    "wipe" => { return 4 }
+    else => { return 0 }
+  }
+}
+
+// the same work without a window: `--list`, `--run quick|full|fix|wipe PATH --yes`
+fn cli(a: List[Text]) uses io, disk, clock, fs_read, fs_write {
+  var m = start(disk_platform(), disk_admin(), disk_list())
+  if a[0] == "--list" {
+    for d in m.disks {
+      var why = refusal(d, m.platform)
+      if why == "" {
+        why = "можно"
+      }
+      print(d.path + "  " + human(d.size) + "  " + d.bus + "  [" + d.mounts + "]  " + d.name + "  — " + why)
+    }
+    return
+  }
+  if len(a) != 4 or a[0] != "--run" or act_code(a[1]) == 0 or a[3] != "--yes" {
+    print("usage: sdcard --list | sdcard --run quick|full|fix|wipe PATH --yes   (--yes: everything on PATH is destroyed)")
+    return
+  }
+  m = launch(m with { sel: a[2] }, act_code(a[1]), now_ms())
+  if not busy(m) {
+    print(m.msg)
+    return
+  }
+  let t0 = now_ms()
+  disk_trap_log(log_name)
+  logw(t0, "=== старт (консоль): " + join(a, " ") + ", папка " + files_cwd())
+  logw(t0, "стадия: " + stage_name(m.stage) + " операций " + show(len(m.plan)))
+  let h = disk_open(m.sel, true)
+  if h == 0 {
+    print("не открылась: " + ru_error(disk_error()))
+    logw(t0, "не открылась: " + disk_error())
+    return
+  }
+  var shown = now_ms()
+  var last = ""
+  while busy(m) {
+    let before = m
+    if m.pos < len(m.plan) {
+      let o = m.plan[m.pos]
+      logw(t0, op_line(o))
+      let ts = now_ms()
+      let r = run_op(h, o, m.seed)
+      let took = now_ms() - ts
+      logw(t0, res_line(r, took))
+      m = after_op(m, o, r, took)
+      if busy(m) and disk_stuck(h) >= 3 {
+        m = idle(m, "Карта перестала отвечать: 3 раза подряд не ответила за 30 с (последнее: " + op_human(o) + ").")
+      }
+    }
+    if busy(m) and m.pos >= len(m.plan) {
+      m = advance(m, now_ms())
+    }
+    log_changes(t0, before, m)
+    let name = stage_name(m.stage)
+    if name != last or now_ms() - shown > 2000 {
+      if busy(m) {
+        print(name + "  " + show(m.done * 100 / max(m.total, 1)) + "%  запись " + speed(m.wbytes, m.wms) + "  чтение " + speed(m.rbytes, m.rms))
+      }
+      last = name
+      shown = now_ms()
+    }
+  }
+  disk_close(h)
+  match known_here(m) {
+    some(v) => {
+      for t in verdict_lines(v) {
+        print(t)
+      }
+      print("real_bytes=" + show(v.real) + " how=" + v.how + " kind=" + v.kind)
+    }
+    none => { }
+  }
+  if m.msg != "" {
+    print(m.msg)
+  }
+}
+
+fn main() uses ui, disk, clock, io, env, fs_read, fs_write {
+  let a = args()
+  if len(a) > 0 {
+    cli(a)
+    return
+  }
+  let platform = disk_platform()
+  if platform == "windows" and not disk_admin() {
+    if disk_elevate() {
+      return
+    }
+  }
+  match ui_listen(0, false) {
+    none => { trap("cannot open a port") }
+    some(_port) => { }
+  }
+  let t0 = now_ms()
+  disk_trap_log(log_name)
+  logw(t0, "=== старт: время " + show(t0) + " мс от 1970, " + platform + ", админ=" + show(disk_admin()) + ", папка " + files_cwd())
+  ui_window("Проверка карт памяти")
+  print("Проверка карт памяти: окно открыто в браузере. Пока идёт работа, не закрывай это окно — программа остановится.")
+  print("Лог пишется в " + files_cwd() + "/" + log_name)
+  var m = start(platform, disk_admin(), disk_list())
+  for d0 in m.disks {
+    logw(t0, "диск: " + drive_text(d0, platform))
+  }
+  var h = 0
+  var shown = 0
+  ui_show(view(m, now_ms()))
+  while true {
+    var ev = UiTick
+    if busy(m) {
+      ev = ui_next_now()
+    } else {
+      ev = ui_next()
+    }
+    if ev == UiClosed and not busy(m) {
+      break
+    }
+    if ev != UiTick {
+      if ev != UiOpened {
+        logw(t0, "событие: " + show(ev))
+      }
+      let before = m
+      m = update(m, ev, now_ms())
+      log_changes(t0, before, m)
+    }
+    if m.want == "refresh" {
+      m = m with { disks: disk_list(), want: "" }
+      for d1 in m.disks {
+        logw(t0, "диск: " + drive_text(d1, platform))
+      }
+    }
+    if m.want == "elevate" {
+      m = m with { want: "" }
+      if disk_elevate() {
+        break
+      }
+    }
+    if busy(m) and h == 0 {
+      logw(t0, "открываю " + m.sel + " для записи")
+      h = disk_open(m.sel, true)
+      if h == 0 {
+        let before = m
+        m = idle(m, "Не открылась: " + ru_error(disk_error()))
+        log_changes(t0, before, m)
+      } else {
+        logw(t0, "открыта, размер по словам карты " + show(disk_size(h)) + " байт")
+      }
+    }
+    if busy(m) and h != 0 {
+      let before = m
+      if m.pos < len(m.plan) {
+        let o = m.plan[m.pos]
+        logw(t0, op_line(o))
+        let ts = now_ms()
+        let r = run_op(h, o, m.seed)
+        let took = now_ms() - ts
+        logw(t0, res_line(r, took))
+        m = after_op(m, o, r, took)
+        if busy(m) and disk_stuck(h) >= 3 {
+          m = idle(m, "Карта перестала отвечать: 3 раза подряд не ответила за 30 с (последнее: " + op_human(o) + "). Вынь карту, вставь заново и попробуй ещё раз; если повторится на том же месте — пришли SDCard-log.txt.")
+        }
+      }
+      if busy(m) and m.pos >= len(m.plan) {
+        m = advance(m, now_ms())
+      }
+      log_changes(t0, before, m)
+    }
+    if not busy(m) and h != 0 {
+      logw(t0, "закрываю диск")
+      disk_close(h)
+      h = 0
+      m = m with { disks: disk_list() }
+    }
+    let t = now_ms()
+    if not busy(m) or t - shown >= 250 {
+      ui_show(view(m, t))
+      shown = t
+    }
+  }
+  if h != 0 {
+    disk_close(h)
+  }
+  logw(t0, "=== выход")
+}

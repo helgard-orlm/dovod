@@ -1,0 +1,36 @@
+[
+ {
+  "arm": "file",
+  "task": "step",
+  "calls": 1,
+  "read": 41584,
+  "wrote": 3528,
+  "sec": 14.599604845046997,
+  "needs": 0,
+  "attempts": 1,
+  "checked": true,
+  "hidden": 5,
+  "hidden_total": 5,
+  "absent_ok": true,
+  "hidden_detail": "[]",
+  "pass": true,
+  "run": 1
+ },
+ {
+  "arm": "tools",
+  "task": "step",
+  "calls": 2,
+  "read": 25309,
+  "wrote": 3780,
+  "sec": 17.541019439697266,
+  "needs": 1,
+  "attempts": 1,
+  "checked": true,
+  "hidden": 5,
+  "hidden_total": 5,
+  "absent_ok": true,
+  "hidden_detail": "[]",
+  "pass": true,
+  "run": 1
+ }
+]

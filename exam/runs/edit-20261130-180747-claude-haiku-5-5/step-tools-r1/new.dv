@@ -1,0 +1,70 @@
+fn piece_len(at: Int, upto: Int, step: Int) -> Int
+  need at < upto
+  need step > 0
+  ex piece_len(0, 9437184, 4194304) == 4194304
+  ex piece_len(8388608, 9437184, 4194304) == 1048576
+  ex piece_len(0, 9437184, 1048576) == 1048576
+  ex piece_len(8388608, 9437184, 2097152) == 1048576
+{
+  return min(step, upto - at)
+}
+
+fn full_plan(upto: Int) -> List[Op]
+  need upto > 0
+  ex full_plan(5242880) == [OpFill(at: 4194304, n: 1048576), OpFill(at: 0, n: 4194304), OpFlush,
+                            OpCheck(at: 0, n: 4194304), OpCheck(at: 4194304, n: 1048576)]
+{
+  let ps = pieces(0, upto)
+  var out: List[Op] = []
+  for p in reversed(ps) {
+    out.push(OpFill(at: p, n: piece_len(p, upto, disk_chunk)))
+  }
+  out.push(OpFlush)
+  for q in ps {
+    out.push(OpCheck(at: q, n: piece_len(q, upto, disk_chunk)))
+  }
+  return out
+}
+
+fn wipe_plan(upto: Int) -> List[Op]
+  need upto > 0
+  ex wipe_plan(5242880) == [OpZero(at: 0, n: 4194304), OpZero(at: 4194304, n: 1048576), OpFlush, OpReread]
+{
+  var out: List[Op] = []
+  for p in pieces(0, upto) {
+    out.push(OpZero(at: p, n: piece_len(p, upto, disk_chunk)))
+  }
+  out.push(OpFlush)
+  out.push(OpReread)
+  return out
+}
+
+fn fix_plan(f: Fat, sig: Int) -> List[Op]
+  need sig >= 0 and sig <= 4294967295
+  ex len(fix_plan(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5)) == 13
+  ex fix_plan(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5)[0] == OpZero(at: 0, n: 4194304)
+  ex fix_plan(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5)[2] == OpZero(at: 8388608, n: 2048)
+  ex fix_plan(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5)[3] == OpPut(at: 4194304, data: fat_boot(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5))
+  ex fix_plan(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5)[7] == OpPut(at: 7358464, data: fat_head())
+  ex fix_plan(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5)[8] == OpPut(at: 7873536, data: fat_head())
+  ex fix_plan(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5)[9] == OpPut(at: 8388608, data: root_dir())
+  ex fix_plan(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5)[10] == OpPut(at: 0, data: mbr(Fat(start: 8192, sectors: 516096, spc: 4, reserved: 6180, fatsz: 1006, clusters: 126976), 5))
+{
+  let a = f.start * 512
+  let sys_end = (f.start + f.reserved + 2 * f.fatsz + f.spc) * 512     // boot area, both FATs, the root cluster
+  var out: List[Op] = []
+  for p in pieces(0, sys_end) {
+    out.push(OpZero(at: p, n: piece_len(p, sys_end, disk_chunk)))
+  }
+  out.push(OpPut(at: a, data: fat_boot(f, sig)))
+  out.push(OpPut(at: a + 512, data: fat_info(f)))
+  out.push(OpPut(at: a + 6 * 512, data: fat_boot(f, sig)))
+  out.push(OpPut(at: a + 7 * 512, data: fat_info(f)))
+  out.push(OpPut(at: (f.start + f.reserved) * 512, data: fat_head()))
+  out.push(OpPut(at: (f.start + f.reserved + f.fatsz) * 512, data: fat_head()))
+  out.push(OpPut(at: (f.start + f.reserved + 2 * f.fatsz) * 512, data: root_dir()))
+  out.push(OpPut(at: 0, data: mbr(f, sig)))                 // the partition table last: until then nothing is visible
+  out.push(OpFlush)
+  out.push(OpReread)
+  return out
+}
