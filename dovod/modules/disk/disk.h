@@ -19,11 +19,13 @@
 
 #define DV_DISK_MAX 8
 #define DV_DISK_BUF (4 * 1024 * 1024)
+#define DV_DISK_TIMEOUT_MS 30000
 typedef struct {
     bool used, rw;
     int64_t size, sector;
+    int stuck;                 // transfers in a row the disk did not finish in time (Windows)
 #ifdef _WIN32
-    HANDLE h; HANDLE vols[32]; int nvols;
+    HANDLE h, ev; HANDLE vols[32]; int nvols; wchar_t path[64];
 #else
     int fd;
 #endif
@@ -72,11 +74,23 @@ static bool dv_disk_io(dv_disk_t* d, bool wr, int64_t at, unsigned char* buf, in
     if (wr && !d->rw) dv_trap("disk opened for reading only", "disk");
     if (at + n > d->size) { dv_disk_err("beyond the end of the disk", 0); return false; }
 #ifdef _WIN32
+    // overlapped transfer with a time limit: a fake card or a cheap reader may never answer a request;
+    // then the request is cancelled and reported, instead of freezing the whole program
     OVERLAPPED ov; memset(&ov, 0, sizeof ov);
-    ov.Offset = (DWORD)(at & 0xffffffff); ov.OffsetHigh = (DWORD)((uint64_t)at >> 32);
+    ov.Offset = (DWORD)(at & 0xffffffff); ov.OffsetHigh = (DWORD)((uint64_t)at >> 32); ov.hEvent = d->ev;
+    ResetEvent(d->ev);
     DWORD got = 0;
-    BOOL ok = wr ? WriteFile(d->h, buf, (DWORD)n, &got, &ov) : ReadFile(d->h, buf, (DWORD)n, &got, &ov);
-    if (!ok) { dv_disk_err(wr ? "write failed" : "read failed", (long)GetLastError()); return false; }
+    BOOL ok = wr ? WriteFile(d->h, buf, (DWORD)n, NULL, &ov) : ReadFile(d->h, buf, (DWORD)n, NULL, &ov);
+    if (!ok && GetLastError() != ERROR_IO_PENDING) { d->stuck = 0; dv_disk_err(wr ? "write failed" : "read failed", (long)GetLastError()); return false; }
+    if (WaitForSingleObject(d->ev, DV_DISK_TIMEOUT_MS) == WAIT_TIMEOUT) {
+        CancelIoEx(d->h, &ov);
+        GetOverlappedResult(d->h, &ov, &got, TRUE);       // wait until the cancelled request lets go of the buffer
+        d->stuck++;
+        dv_disk_err(wr ? "the card did not finish a write in 30 s" : "the card did not answer a read in 30 s", (long)d->stuck);
+        return false;
+    }
+    if (!GetOverlappedResult(d->h, &ov, &got, FALSE)) { d->stuck = 0; dv_disk_err(wr ? "write failed" : "read failed", (long)GetLastError()); return false; }
+    d->stuck = 0;
     if ((int64_t)got != n) { dv_disk_err(wr ? "short write" : "short read", (long)got); return false; }
 #else
     int64_t done = 0;
@@ -144,7 +158,13 @@ static dv_text dv_disk_check_raw(int64_t h, int64_t at, int64_t n, int64_t seed)
     return dv_text_new(out, k);
 }
 
+// the program's crash message (a trap) also goes to this file; "" = only to the console
+static void dv_disk_trap_log(dv_text path) {
+    int64_t n = path.n < (int64_t)sizeof dv_trap_log - 1 ? path.n : (int64_t)sizeof dv_trap_log - 1;
+    memcpy(dv_trap_log, path.p, (size_t)n); dv_trap_log[n] = 0;
+}
 static int64_t dv_disk_size(int64_t h) { return dv_disk_get(h)->size; }
+static int64_t dv_disk_stuck(int64_t h) { return dv_disk_get(h)->stuck; }
 static int64_t dv_disk_sector(int64_t h) { return dv_disk_get(h)->sector; }
 static dv_text dv_disk_error(void) { return dv_text_new(dv_disk_errbuf, (int64_t)strlen(dv_disk_errbuf)); }
 
@@ -162,7 +182,9 @@ static bool dv_disk_admin(void) {
 }
 static bool dv_disk_elevate(void) {
     wchar_t exe[MAX_PATH]; if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return false;
-    HINSTANCE r = ShellExecuteW(NULL, L"runas", exe, NULL, NULL, SW_SHOWNORMAL);
+    wchar_t dir[MAX_PATH]; wcscpy(dir, exe);                 // run in the exe's folder (runas would pick System32)
+    wchar_t* cut = wcsrchr(dir, L'\\'); if (cut) *cut = 0;
+    HINSTANCE r = ShellExecuteW(NULL, L"runas", exe, NULL, cut ? dir : NULL, SW_SHOWNORMAL);
     return (INT_PTR)r > 32;
 }
 
@@ -271,32 +293,43 @@ static int64_t dv_disk_open(dv_text path, bool rw) {
     dv_disk_t* d = &dv_disks[slot]; memset(d, 0, sizeof *d);
     if (rw && !dv_disk_lock_volumes(d, disknum)) { dv_disk_unlock(d); return 0; }
     wchar_t* w = dv_wide(path.p, path.n);
+    if (wcslen(w) < 64) wcscpy(d->path, w);
+    HANDLE q = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (q == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError(); free(w); dv_disk_unlock(d);
+        dv_disk_err(e == ERROR_ACCESS_DENIED ? "access denied (run as administrator)" : "cannot open the disk", (long)e); return 0;
+    }
+    GET_LENGTH_INFORMATION li; DISK_GEOMETRY_EX g; DWORD got = 0;
+    if (DeviceIoControl(q, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &li, sizeof li, &got, NULL)) d->size = (int64_t)li.Length.QuadPart;
+    if (DeviceIoControl(q, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, NULL, 0, &g, sizeof g, &got, NULL)) {
+        d->sector = (int64_t)g.Geometry.BytesPerSector; if (!d->size) d->size = (int64_t)g.DiskSize.QuadPart;
+    }
+    CloseHandle(q);
+    if (d->size <= 0) { free(w); dv_disk_unlock(d); dv_disk_err("no card in the reader (size 0)", 0); return 0; }
+    if (d->sector != 512) { free(w); dv_disk_unlock(d); dv_disk_err("sector size is not 512", (long)d->sector); return 0; }
     d->h = CreateFileW(w, GENERIC_READ | (rw ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-                       FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH, NULL);
+                       FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, NULL);
     free(w);
     if (d->h == INVALID_HANDLE_VALUE) {
         DWORD e = GetLastError(); dv_disk_unlock(d);
         dv_disk_err(e == ERROR_ACCESS_DENIED ? "access denied (run as administrator)" : "cannot open the disk", (long)e); return 0;
     }
-    GET_LENGTH_INFORMATION li; DISK_GEOMETRY_EX g; DWORD got = 0;
-    if (DeviceIoControl(d->h, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &li, sizeof li, &got, NULL)) d->size = (int64_t)li.Length.QuadPart;
-    if (DeviceIoControl(d->h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, NULL, 0, &g, sizeof g, &got, NULL)) {
-        d->sector = (int64_t)g.Geometry.BytesPerSector; if (!d->size) d->size = (int64_t)g.DiskSize.QuadPart;
-    }
-    if (d->size <= 0) { CloseHandle(d->h); dv_disk_unlock(d); dv_disk_err("no card in the reader (size 0)", 0); return 0; }
-    if (d->sector != 512) { CloseHandle(d->h); dv_disk_unlock(d); dv_disk_err("sector size is not 512", (long)d->sector); return 0; }
+    d->ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     d->rw = rw; d->used = true;
     return slot;
 }
 static bool dv_disk_flush(int64_t h) { dv_disk_t* d = dv_disk_get(h); return FlushFileBuffers(d->h) != 0; }
-static bool dv_disk_reread(int64_t h) {
+static bool dv_disk_reread(int64_t h) {     // on a plain (not overlapped) handle of its own
     dv_disk_t* d = dv_disk_get(h); DWORD got;
-    return DeviceIoControl(d->h, IOCTL_DISK_UPDATE_PROPERTIES, NULL, 0, NULL, 0, &got, NULL) != 0;
+    HANDLE q = CreateFileW(d->path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (q == INVALID_HANDLE_VALUE) return false;
+    bool ok = DeviceIoControl(q, IOCTL_DISK_UPDATE_PROPERTIES, NULL, 0, NULL, 0, &got, NULL) != 0;
+    CloseHandle(q); return ok;
 }
 static void dv_disk_close(int64_t h) {
     dv_disk_t* d = dv_disk_get(h);
     if (d->rw) FlushFileBuffers(d->h);
-    CloseHandle(d->h); dv_disk_unlock(d); d->used = false;
+    CloseHandle(d->h); CloseHandle(d->ev); dv_disk_unlock(d); d->used = false;
 }
 
 // =====================================================================================================

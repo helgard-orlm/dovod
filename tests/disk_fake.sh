@@ -10,7 +10,7 @@ T=$(mktemp -d); fail=0; LOOPS=(); DMS=()
 cleanup() {
   for d in "${DMS[@]}"; do dmsetup remove "$d" 2>/dev/null; done
   for l in "${LOOPS[@]}"; do losetup -d "$l" 2>/dev/null; done
-  rm -f "$T"/*.img "$T"/sdcard "$T"/fill.bin "$T"/back.bin; rmdir "$T"
+  rm -f "$T"/*.img "$T"/sdcard "$T"/fill.bin "$T"/back.bin "$T"/SDCard-log.txt; rmdir "$T"
 }
 trap cleanup EXIT
 bin/dovod build examples/sdcard.dv -o "$T/sdcard" >/dev/null || { echo "FAIL: build"; exit 1; }
@@ -23,7 +23,7 @@ l=$(mk ok); LOOPS+=("$l"); printf "0 $R linear $l 0\n" | dmsetup create dvtest_o
 l=$(mk odd); LOOPS+=("$l"); O=$((201 * 2048)); tbl=""; s=0
 while [ $s -lt $C ]; do n=$O; [ $((s + n)) -gt $C ] && n=$((C - s)); tbl+="$s $n linear $l 0\n"; s=$((s + n)); done
 printf "$tbl" | dmsetup create dvtest_odd && DMS+=(dvtest_odd)
-run() { DOVOD_DISK_TEST=dvtest "$T/sdcard" --run "$1" "/dev/mapper/dvtest_$2" --yes 2>&1 | grep -o 'real_bytes=[0-9]* how=[a-z]* kind=[a-z]*'; }
+run() { (cd "$T" && DOVOD_DISK_TEST=dvtest ./sdcard --run "$1" "/dev/mapper/dvtest_$2" --yes 2>&1) | grep -o 'real_bytes=[0-9]* how=[a-z]* kind=[a-z]*'; }
 expect() { local got; got=$(run "$1" "$2"); [ "$got" = "$3" ] && echo "ok   $1 $2: $got" || { echo "FAIL $1 $2: got '$got', want '$3'"; fail=1; }; }
 expect quick wrap "real_bytes=268435456 how=quick kind=mirror"
 expect quick lost "real_bytes=268435456 how=quick kind=lost"
@@ -55,8 +55,10 @@ for n in odd wrap; do
   fi
   losetup -d "$L"
 done
-"$T/sdcard" --run wipe /dev/mapper/dvtest_ok --yes >/dev/null 2>&1      # not listed without DOVOD_DISK_TEST: refused
+(cd "$T" && ./sdcard --run wipe /dev/mapper/dvtest_ok --yes >/dev/null 2>&1)      # not listed without DOVOD_DISK_TEST: refused
 cmp -s -n 4096 /dev/mapper/dvtest_ok /dev/zero && { echo "FAIL: an unlisted disk was wiped"; fail=1; } || echo "ok   unlisted disk refused"
-DOVOD_DISK_TEST=dvtest "$T/sdcard" --run wipe /dev/mapper/dvtest_ok --yes >/dev/null 2>&1
+(cd "$T" && DOVOD_DISK_TEST=dvtest ./sdcard --run wipe /dev/mapper/dvtest_ok --yes >/dev/null 2>&1)
+grep -q "← ok" "$T/SDCard-log.txt" && grep -q "=== старт (консоль)" "$T/SDCard-log.txt" && echo "ok   log written" || { echo "FAIL: no log"; fail=1; }
+[ -n "${KEEP_LOG:-}" ] && cp "$T/SDCard-log.txt" "$KEEP_LOG"
 cmp -s -n 268435456 /dev/mapper/dvtest_ok /dev/zero && echo "ok   wipe" || { echo "FAIL wipe"; fail=1; }
 [ $fail = 0 ] && echo "disk_fake: all passed" || { echo "disk_fake: FAILED"; exit 1; }

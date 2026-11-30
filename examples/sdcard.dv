@@ -8,7 +8,7 @@
 // upper addresses onto real lower ones (or drops them); the lower address is written LATER, so reading
 // the upper one returns the lower one's stamp (`lower` in DiskCheck) or no stamp at all — the card is
 // caught at the first address that does not keep its own data.
-//   Quick test: 256 KiB at a power-of-two grid (≤ 257 points), then halving the gap down to 256 KiB.
+//   Quick test: 256 KiB at a power-of-two grid (≤ 65 points), then halving the gap down to 256 KiB.
 //     Catches the usual fakes (addresses cut to fewer bits, or writes dropped); not every exotic one.
 //   Full test: the whole range in 4 MiB pieces — catches any mapping; slow (the card's own speed).
 //   Repair: quick test -> full test of what looked real -> a new MBR with ONE FAT32 partition that ends
@@ -17,11 +17,13 @@
 //   Wipe: zeros over the real part (the closest thing to a "low-level format" a card reader allows).
 use ui
 use disk
+use files
 
 const mib: Int = 1048576
 const probe_blk: Int = 262144
 const part_start: Int = 8192                 // the partition starts at 4 MiB (sectors), like the SD standard
 const vol_label: Text = "SDCARD     "        // 11 bytes
+const log_name: Text = "SDCard-log.txt"      // in the folder the program runs in (next to the .exe)
 
 enum Op { OpFill(at: Int, n: Int), OpCheck(at: Int, n: Int), OpZero(at: Int, n: Int), OpPut(at: Int, data: Text), OpFlush, OpReread }
 enum Res { ROk, RFail(why: Text), RChecked(c: DiskCheck) }
@@ -61,14 +63,16 @@ fn align_down(x: Int, a: Int) -> Int
   return x / a * a
 }
 
-// the grid step of the quick test: a power of two, at least 4 MiB, at most ~256 points on the card
+// the grid step of the quick test: a power of two, at least 4 MiB, at most ~64 points on the card
+// (a cheap card spends about a second on every scattered write: 256 points took minutes)
 fn probe_step(size: Int) -> Int
   need size > 0
-  ex probe_step(32000000000) == 134217728
+  ex probe_step(32000000000) == 536870912
+  ex probe_step(8000000000) == 134217728
   ex probe_step(268435456) == 4194304
   ex probe_step(1) == 4194304
 {
-  return max(4 * mib, pow2_at_least((size + 255) / 256))
+  return max(4 * mib, pow2_at_least((size + 63) / 64))
 }
 
 // where the quick test writes: every step from 0, plus one block at the very end of the card
@@ -1021,14 +1025,20 @@ fn drive_rows(m: Model) -> List[UiNode]
 }
 
 fn progress_box(m: Model, now: Int) -> UiNode
-  ex progress_box(start("linux", true, []) with { stage: SWipe, total: 100, done: 50, started: 0 }, 1000) == UiBox(title: "Идёт работа", kids: [UiText(text: "Стираю нулями"), UiProgress(value: 50, total: 100), UiText(text: "запись — · чтение — · осталось меньше минуты"), UiButton(id: "stop", arg: 0, label: "Остановить")])
+  ex progress_box(start("linux", true, []) with { stage: SWipe, total: 100, done: 50, started: 0 }, 1000) == UiBox(title: "Идёт работа", kids: [UiText(text: "Стираю нулями"), UiProgress(value: 50, total: 100), UiText(text: "запись — · чтение — · осталось меньше минуты"), UiText(text: ""), UiButton(id: "stop", arg: 0, label: "Остановить")])
+  ex progress_box(start("linux", true, []) with { stage: SWipe, plan: [OpCheck(at: 805306368, n: 262144)], total: 100, done: 50, started: 0 }, 1000) != progress_box(start("linux", true, []) with { stage: SWipe, total: 100, done: 50, started: 0 }, 1000)
 {
   var eta = "—"
   if m.done > 0 {
     eta = minutes((now - m.started) * (m.total - m.done) / m.done)
   }
+  var now_doing = ""
+  if m.pos < len(m.plan) {
+    now_doing = "сейчас: " + op_human(m.plan[m.pos])
+  }
   return UiBox(title: "Идёт работа", kids: [UiText(text: stage_name(m.stage)), UiProgress(value: m.done, total: max(m.total, 1)),
     UiText(text: "запись " + speed(m.wbytes, m.wms) + " · чтение " + speed(m.rbytes, m.rms) + " · осталось " + eta),
+    UiText(text: now_doing),
     UiButton(id: "stop", arg: 0, label: "Остановить")])
 }
 
@@ -1092,8 +1102,9 @@ fn view(m: Model, now: Int) -> UiNode
   if m.msg != "" {
     kids.push(UiText(text: m.msg))
   }
+  kids.push(UiText(text: "Подробный журнал работы: файл " + log_name + " рядом с программой."))
   kids.push(UiBox(title: "Как это работает", kids: [
-    UiText(text: "Быстрая проверка пишет метки в ~250 точек от конца карты к началу и читает их обратно: поддельная карта отдаёт вместо верхних меток нижние или пустоту. Потом делением пополам находит границу с точностью до 256 КБ."),
+    UiText(text: "Быстрая проверка пишет метки в ~64 точки от конца карты к началу и читает их обратно: поддельная карта отдаёт вместо верхних меток нижние или пустоту. Потом делением пополам находит границу с точностью до 256 КБ."),
     UiText(text: "Полная проверка делает то же для каждого сектора. Долго: столько, сколько карта пишет и читает весь объём."),
     UiText(text: "Починить: проверка → полная проверка найденного объёма → новая таблица разделов с одним разделом FAT32 ровно на настоящую память. Контроллер карты продолжит врать про объём (это меняет только заводская программа), но файлы туда больше не попадут."),
     UiText(text: "Стереть нулями: запись нулей по настоящему объёму — то, что можно сделать вместо «низкоуровневого форматирования» через кардридер.")]))
@@ -1114,6 +1125,8 @@ fn ru_error(t: Text) -> Text
                ["cannot open the disk", "диск не открылся"],
                ["write failed", "ошибка записи"],
                ["read failed", "ошибка чтения"],
+               ["the card did not answer a read in 30 s", "карта не ответила на чтение за 30 с"],
+               ["the card did not finish a write in 30 s", "карта не закончила запись за 30 с"],
                ["sector size is not 512", "размер сектора не 512 — это не обычная карта"]]
   for k in known {
     if starts_with(t, k[0]) {
@@ -1121,6 +1134,120 @@ fn ru_error(t: Text) -> Text
     }
   }
   return t
+}
+
+// ------------------------------------------------------------------------------------------ log --
+
+fn op_line(o: Op) -> Text
+  ex op_line(OpFill(at: 4194304, n: 262144)) == "→ запись меток 4194304 +262144"
+  ex op_line(OpCheck(at: 0, n: 512)) == "→ чтение 0 +512"
+  ex op_line(OpZero(at: 512, n: 1024)) == "→ нули 512 +1024"
+  ex op_line(OpPut(at: 0, data: "ab")) == "→ запись разметки 0 +2"
+  ex op_line(OpFlush) == "→ сброс буфера карты"
+  ex op_line(OpReread) == "→ перечитать таблицу разделов"
+{
+  match o {
+    OpFill(at, n) => { return "→ запись меток " + show(at) + " +" + show(n) }
+    OpCheck(at, n) => { return "→ чтение " + show(at) + " +" + show(n) }
+    OpZero(at, n) => { return "→ нули " + show(at) + " +" + show(n) }
+    OpPut(at, data) => { return "→ запись разметки " + show(at) + " +" + show(len(data)) }
+    OpFlush => { return "→ сброс буфера карты" }
+    OpReread => { return "→ перечитать таблицу разделов" }
+  }
+}
+
+// what the card is doing right now, for a person
+fn op_human(o: Op) -> Text
+  ex op_human(OpCheck(at: 805306368, n: 262144)) == "читаю метки на 805 МБ"
+  ex op_human(OpFill(at: 0, n: 4194304)) == "пишу метки на 0 МБ"
+  ex op_human(OpZero(at: 2000000000, n: 512)) == "пишу нули на 2.0 ГБ"
+  ex op_human(OpPut(at: 0, data: "x")) == "пишу таблицу разделов и FAT32"
+  ex op_human(OpFlush) == "жду, пока карта допишет свой буфер"
+  ex op_human(OpReread) == "прошу систему перечитать карту"
+{
+  match o {
+    OpFill(at) => { return "пишу метки на " + human(at) }
+    OpCheck(at) => { return "читаю метки на " + human(at) }
+    OpZero(at) => { return "пишу нули на " + human(at) }
+    OpPut => { return "пишу таблицу разделов и FAT32" }
+    OpFlush => { return "жду, пока карта допишет свой буфер" }
+    OpReread => { return "прошу систему перечитать карту" }
+  }
+}
+
+fn res_line(r: Res, ms: Int) -> Text
+  ex res_line(ROk, 12) == "← ok 12 мс"
+  ex res_line(RFail(why: "ошибка записи (code 1117)"), 30000) == "← ОШИБКА 30000 мс: ошибка записи (code 1117)"
+  ex res_line(RChecked(c: DiskCheck(own: 1, lower: 0, higher: 0, hsrc: -1, stale: 0, bad: 0, other: 0, err: false, first: -1)), 5) == "← 5 мс свои=1"
+  ex res_line(RChecked(c: DiskCheck(own: 0, lower: 2, higher: 1, hsrc: 77, stale: 3, bad: 4, other: 5, err: true, first: 0)), 5) == "← 5 мс свои=0 снизу=2 сверху=1(с 77) старые=3 битые=4 пусто=5 ОШИБКА-ЧТЕНИЯ первый-чужой=0"
+{
+  match r {
+    ROk => { return "← ok " + show(ms) + " мс" }
+    RFail(why) => { return "← ОШИБКА " + show(ms) + " мс: " + why }
+    RChecked(c) => {
+      var t = "← " + show(ms) + " мс свои=" + show(c.own)
+      if c.lower > 0 {
+        t = t + " снизу=" + show(c.lower)
+      }
+      if c.higher > 0 {
+        t = t + " сверху=" + show(c.higher) + "(с " + show(c.hsrc) + ")"
+      }
+      if c.stale > 0 {
+        t = t + " старые=" + show(c.stale)
+      }
+      if c.bad > 0 {
+        t = t + " битые=" + show(c.bad)
+      }
+      if c.other > 0 {
+        t = t + " пусто=" + show(c.other)
+      }
+      if c.err {
+        t = t + " ОШИБКА-ЧТЕНИЯ"
+      }
+      if c.first >= 0 {
+        t = t + " первый-чужой=" + show(c.first)
+      }
+      return t
+    }
+  }
+}
+
+fn stamp(ms: Int) -> Text
+  need ms >= 0
+  ex stamp(0) == "[0.000]"
+  ex stamp(61234) == "[61.234]"
+  ex stamp(5) == "[0.005]"
+{
+  var frac = show(ms % 1000)
+  while len(frac) < 3 {
+    frac = "0" + frac
+  }
+  return "[" + show(ms / 1000) + "." + frac + "]"
+}
+
+fn drive_text(d: DiskInfo, platform: Text) -> Text
+  ex drive_text(DiskInfo(path: "p", size: 5, bus: "usb", removable: true, system: false, mounts: "E:", name: "N"), "windows") == "p size=5 bus=usb removable=true system=false mounts=E: name=N refusal="
+{
+  return d.path + " size=" + show(d.size) + " bus=" + d.bus + " removable=" + show(d.removable) + " system=" + show(d.system) +
+         " mounts=" + d.mounts + " name=" + d.name + " refusal=" + refusal(d, platform)
+}
+
+// one line into the log file and nowhere else; `t0` = when the program started
+fn logw(t0: Int, t: Text) uses fs_write, clock {
+  let _ok = files_append(log_name, stamp(max(now_ms() - t0, 0)) + " " + t + "\n")
+}
+
+// what changed in the model that is worth a line: stage, message, verdict
+fn log_changes(t0: Int, a: Model, b: Model) uses fs_write, clock {
+  if stage_name(a.stage) != stage_name(b.stage) or (a.stage != b.stage and b.stage == SIdle) {
+    logw(t0, "стадия: " + stage_name(b.stage) + " (" + show(b.stage) + ") операций " + show(len(b.plan)) + ", байт " + show(b.total))
+  }
+  if a.msg != b.msg and b.msg != "" {
+    logw(t0, "сообщение: " + b.msg)
+  }
+  if a.known != b.known {
+    logw(t0, "итог: " + show(b.known))
+  }
 }
 
 // ------------------------------------------------------------------------------------------ shell --
@@ -1178,7 +1305,7 @@ fn act_code(t: Text) -> Int
 }
 
 // the same work without a window: `--list`, `--run quick|full|fix|wipe PATH --yes`
-fn cli(a: List[Text]) uses io, disk, clock {
+fn cli(a: List[Text]) uses io, disk, clock, fs_read, fs_write {
   var m = start(disk_platform(), disk_admin(), disk_list())
   if a[0] == "--list" {
     for d in m.disks {
@@ -1199,23 +1326,36 @@ fn cli(a: List[Text]) uses io, disk, clock {
     print(m.msg)
     return
   }
+  let t0 = now_ms()
+  disk_trap_log(log_name)
+  logw(t0, "=== старт (консоль): " + join(a, " ") + ", папка " + files_cwd())
+  logw(t0, "стадия: " + stage_name(m.stage) + " операций " + show(len(m.plan)))
   let h = disk_open(m.sel, true)
   if h == 0 {
     print("не открылась: " + ru_error(disk_error()))
+    logw(t0, "не открылась: " + disk_error())
     return
   }
   var shown = now_ms()
   var last = ""
   while busy(m) {
+    let before = m
     if m.pos < len(m.plan) {
       let o = m.plan[m.pos]
-      let t0 = now_ms()
+      logw(t0, op_line(o))
+      let ts = now_ms()
       let r = run_op(h, o, m.seed)
-      m = after_op(m, o, r, now_ms() - t0)
+      let took = now_ms() - ts
+      logw(t0, res_line(r, took))
+      m = after_op(m, o, r, took)
+      if busy(m) and disk_stuck(h) >= 3 {
+        m = idle(m, "Карта перестала отвечать: 3 раза подряд не ответила за 30 с (последнее: " + op_human(o) + ").")
+      }
     }
     if busy(m) and m.pos >= len(m.plan) {
       m = advance(m, now_ms())
     }
+    log_changes(t0, before, m)
     let name = stage_name(m.stage)
     if name != last or now_ms() - shown > 2000 {
       if busy(m) {
@@ -1240,7 +1380,7 @@ fn cli(a: List[Text]) uses io, disk, clock {
   }
 }
 
-fn main() uses ui, disk, clock, io, env {
+fn main() uses ui, disk, clock, io, env, fs_read, fs_write {
   let a = args()
   if len(a) > 0 {
     cli(a)
@@ -1256,9 +1396,16 @@ fn main() uses ui, disk, clock, io, env {
     none => { trap("cannot open a port") }
     some(_port) => { }
   }
+  let t0 = now_ms()
+  disk_trap_log(log_name)
+  logw(t0, "=== старт: время " + show(t0) + " мс от 1970, " + platform + ", админ=" + show(disk_admin()) + ", папка " + files_cwd())
   ui_window("Проверка карт памяти")
   print("Проверка карт памяти: окно открыто в браузере. Пока идёт работа, не закрывай это окно — программа остановится.")
+  print("Лог пишется в " + files_cwd() + "/" + log_name)
   var m = start(platform, disk_admin(), disk_list())
+  for d0 in m.disks {
+    logw(t0, "диск: " + drive_text(d0, platform))
+  }
   var h = 0
   var shown = 0
   ui_show(view(m, now_ms()))
@@ -1273,10 +1420,18 @@ fn main() uses ui, disk, clock, io, env {
       break
     }
     if ev != UiTick {
+      if ev != UiOpened {
+        logw(t0, "событие: " + show(ev))
+      }
+      let before = m
       m = update(m, ev, now_ms())
+      log_changes(t0, before, m)
     }
     if m.want == "refresh" {
       m = m with { disks: disk_list(), want: "" }
+      for d1 in m.disks {
+        logw(t0, "диск: " + drive_text(d1, platform))
+      }
     }
     if m.want == "elevate" {
       m = m with { want: "" }
@@ -1285,23 +1440,37 @@ fn main() uses ui, disk, clock, io, env {
       }
     }
     if busy(m) and h == 0 {
+      logw(t0, "открываю " + m.sel + " для записи")
       h = disk_open(m.sel, true)
       if h == 0 {
+        let before = m
         m = idle(m, "Не открылась: " + ru_error(disk_error()))
+        log_changes(t0, before, m)
+      } else {
+        logw(t0, "открыта, размер по словам карты " + show(disk_size(h)) + " байт")
       }
     }
     if busy(m) and h != 0 {
+      let before = m
       if m.pos < len(m.plan) {
         let o = m.plan[m.pos]
-        let t0 = now_ms()
+        logw(t0, op_line(o))
+        let ts = now_ms()
         let r = run_op(h, o, m.seed)
-        m = after_op(m, o, r, now_ms() - t0)
+        let took = now_ms() - ts
+        logw(t0, res_line(r, took))
+        m = after_op(m, o, r, took)
+        if busy(m) and disk_stuck(h) >= 3 {
+          m = idle(m, "Карта перестала отвечать: 3 раза подряд не ответила за 30 с (последнее: " + op_human(o) + "). Вынь карту, вставь заново и попробуй ещё раз; если повторится на том же месте — пришли SDCard-log.txt.")
+        }
       }
       if busy(m) and m.pos >= len(m.plan) {
         m = advance(m, now_ms())
       }
+      log_changes(t0, before, m)
     }
     if not busy(m) and h != 0 {
+      logw(t0, "закрываю диск")
       disk_close(h)
       h = 0
       m = m with { disks: disk_list() }
@@ -1315,4 +1484,5 @@ fn main() uses ui, disk, clock, io, env {
   if h != 0 {
     disk_close(h)
   }
+  logw(t0, "=== выход")
 }

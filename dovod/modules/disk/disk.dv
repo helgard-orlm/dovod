@@ -37,8 +37,10 @@ extern fn disk_admin() -> Bool uses disk                       // may this progr
 extern fn disk_elevate() -> Bool uses disk                     // Windows: start this program again as administrator
 extern fn disk_list_raw() -> List[Text] uses disk              // raw; use disk_list
 extern fn disk_open(path: Text, write: Bool) -> Int uses disk  // a handle, 0 = failed (disk_error says why)
+extern fn disk_trap_log(path: Text) uses disk                   // a crash message also goes to this file
 extern fn disk_error() -> Text uses disk                       // what the last failed call ran into
 extern fn disk_size(h: Int) -> Int uses disk                   // bytes, as the disk CLAIMS
+extern fn disk_stuck(h: Int) -> Int uses disk                  // transfers in a row that ran out of time (30 s, Windows)
 extern fn disk_close(h: Int) uses disk
 extern fn disk_flush(h: Int) -> Bool uses disk
 extern fn disk_reread(h: Int) -> Bool uses disk                // ask the OS to read the partition table again

@@ -52,6 +52,7 @@ static char dv_trap_msg[600];
 static int dv_argc = 0;
 static char** dv_argv = NULL;
 
+static char dv_trap_log[600] = "";   // a module may name a file that also receives the trap message
 static _Noreturn void dv_trap(const char* msg, const char* loc) {
     if (dv_test_mode) {
         snprintf(dv_trap_msg, sizeof dv_trap_msg, "%s (at %s)", msg, loc);
@@ -67,6 +68,7 @@ static _Noreturn void dv_trap(const char* msg, const char* loc) {
 #else
     fflush(stdout);
     fprintf(stderr, "trap: %s (at %s)\n", msg, loc);
+    if (dv_trap_log[0]) { FILE* tf = fopen(dv_trap_log, "ab"); if (tf) { fprintf(tf, "TRAP: %s (at %s)\n", msg, loc); fclose(tf); } }
     exit(70);
 #endif
 }
