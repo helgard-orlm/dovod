@@ -288,9 +288,10 @@ dovod prove FILE [--open] [--json]
                             claims shown for every input; counterexamples, each run to confirm it (see Proofs)
 dovod card FILE             interface only: signatures, contracts, two examples each — hand this to
                             another agent instead of the source
-dovod context FILE NAME [--budget TOKENS]
+dovod context FILE NAME [--callers] [--budget TOKENS]
                             before changing NAME: its code, contracts of what it calls (no bodies), the types and
-                            constants it uses, the exact lines that call it, which examples will recheck it
+                            constants it uses, the exact lines that call it, which examples will recheck it;
+                            --callers adds the whole code of every direct caller (for a new signature or name)
 dovod replace FILE NEW.dv [--base SHA] [--dry] [--drop NAME] [--allow-errors] [--strength] [--json]
                             put every fn/record/enum/const of NEW.dv into FILE by name (same name = replaced,
                             new name = added, `use` lines added; `-` = stdin), check the file as it would be,
@@ -300,7 +301,8 @@ dovod spec                  this file
 dovod modules               the modules; `dovod spec NAME` — a module's page; `dovod spec modules` — writing one
 ```
 
-Changing existing code: `dovod context FILE f` instead of reading the whole file; write the new `f` (and,
+Changing existing code: `dovod context FILE f` instead of reading the whole file (`--callers` when the
+signature or the name changes); write the new `f` (and,
 in the same NEW.dv, every caller a changed signature breaks — one `replace` is one atomic change);
 `dovod replace FILE NEW.dv --base SHA`; nothing is written until the whole file checks.
 

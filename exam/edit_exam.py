@@ -25,6 +25,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 DOVOD = os.path.join(ROOT, 'bin', 'dovod')
 MODEL = os.environ.get('EXAM_MODEL', 'claude-haiku-5-5')
+BACKEND = os.environ.get('EXAM_BACKEND', 'claude')          # claude (claude -p) | openai (llama-server etc.)
+URL = os.environ.get('EXAM_URL', 'http://192.168.1.104:8081/v1/chat/completions')
+MAX_TOKENS = int(os.environ.get('EXAM_MAX_TOKENS', '6000'))
+
+
+class Overflow(Exception):
+    pass
 ATTEMPTS = int(os.environ.get('EXAM_ATTEMPTS', '4'))
 NEEDS = 6                      # NEED rounds allowed per task (tools arm)
 CWD = os.path.expanduser('~/.cache/dovod-edit-exam')
@@ -41,8 +48,29 @@ NEED_RULE = """You see only part of prog.dv. If you need another function's code
 you must change), answer with lines `NEED context NAME` and nothing else; you will get it."""
 
 
+def ask_openai(prompt):
+    import urllib.request, urllib.error
+    body = json.dumps({'model': MODEL, 'messages': [{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': prompt}],
+                       'max_tokens': MAX_TOKENS, 'temperature': 0.2}).encode()
+    t = time.time()
+    req = urllib.request.Request(URL, body, {'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=1800) as r:
+            d = json.load(r)
+    except urllib.error.HTTPError as ex:
+        msg = ex.read().decode('utf-8', 'replace')
+        if 'context' in msg.lower() or 'exceed' in msg.lower():
+            raise Overflow(msg[:300])
+        raise SystemExit(f"model call failed: {ex} {msg[:500]}")
+    u = d.get('usage', {})
+    m = d['choices'][0]['message']
+    return (m.get('content') or ''), u.get('prompt_tokens', 0), u.get('completion_tokens', 0), time.time() - t
+
+
 def ask(prompt):
     """One stateless call; the whole conversation is in `prompt`. Returns (text, read_tokens, wrote_tokens, sec)."""
+    if BACKEND == 'openai':
+        return ask_openai(prompt)
     os.makedirs(CWD, exist_ok=True)
     cmd = ['claude', '-p', '--model', MODEL, '--setting-sources', '', '--settings', '{"disableAllHooks":true}',
            '--tools', '', '--strict-mcp-config', '--system-prompt', SYSTEM, '--output-format', 'json']
@@ -78,7 +106,7 @@ def apply(arm, code, d):
     open(os.path.join(d, 'new.dv'), 'w', encoding='utf-8').write(code)
     args = ['replace', 'prog.dv', 'new.dv'] + [x for n in drops for x in ('--drop', n)]
     if arm == 'file':
-        rc, out = sh(args + ['--allow-errors'], d)
+        rc, out = sh(args + ['--allow-errors'], d)  # the whole-file arm keeps every attempt, as a plain editor would
         if not re.search(r'^written', out, re.M):     # the block itself could not be put in (parse error...)
             return False, out
         rc, out = sh(['check', 'prog.dv'], d)
@@ -111,8 +139,9 @@ def run_task(arm, task, d):
         src = open(os.path.join(d, 'prog.dv'), encoding='utf-8').read()
         first = f"prog.dv:\n```dovod\n{src}```\n\nTask: {task['prompt']}\n\n{RULES}"
     else:
-        _, ctx = sh(['context', 'prog.dv', task['fn']], d)
-        first = (f"`dovod context prog.dv {task['fn']}` printed:\n```\n{ctx}\n```\n\nTask: {task['prompt']}\n\n"
+        flag = ['--callers'] if arm == 'callers' else []
+        _, ctx = sh(['context', 'prog.dv', task['fn']] + flag, d)
+        first = (f"`dovod context prog.dv {task['fn']}{' --callers' if flag else ''}` printed:\n```\n{ctx}\n```\n\nTask: {task['prompt']}\n\n"
                  f"{RULES}\n{NEED_RULE}")
     conv = [('user', first)]
     rec = {'arm': arm, 'task': task['id'], 'calls': 0, 'read': 0, 'wrote': 0, 'sec': 0.0, 'needs': 0,
@@ -120,7 +149,12 @@ def run_task(arm, task, d):
     log = open(os.path.join(d, 'log.md'), 'w', encoding='utf-8')
     while rec['attempts'] < ATTEMPTS:
         prompt = '\n\n'.join((f"=== {who.upper()} ===\n{text}") for who, text in conv) + "\n\n=== ASSISTANT ===\n"
-        reply, rd, wr, sec = ask(prompt)
+        try:
+            reply, rd, wr, sec = ask(prompt)
+        except Overflow as ex:
+            rec['overflow'] = str(ex)[:200]
+            log.write(f"\n## CONTEXT OVERFLOW\n{ex}\n")
+            break
         rec['calls'] += 1
         rec['read'] += rd
         rec['wrote'] += wr
@@ -129,7 +163,7 @@ def run_task(arm, task, d):
         conv.append(('assistant', reply))
         code = code_of(reply)
         need = re.findall(r"^\s*NEED context (\w+)", reply, re.M)
-        if arm == 'tools' and need and code is None:
+        if arm != 'file' and need and code is None:
             rec['needs'] += 1
             if rec['needs'] > NEEDS:
                 conv.append(('user', "No more NEED requests: write the change now."))
@@ -183,7 +217,7 @@ def main():
                 recs.append(rec)
                 print(json.dumps({k: rec[k] for k in ('task', 'arm', 'run', 'pass', 'attempts', 'needs', 'hidden',
                                                       'hidden_total', 'absent_ok', 'calls', 'read', 'wrote')}
-                                 | {'sec': round(rec['sec'])}, ensure_ascii=False), flush=True)
+                                 | {'sec': round(rec['sec']), 'overflow': bool(rec.get('overflow'))}, ensure_ascii=False), flush=True)
                 json.dump(recs, open(os.path.join(out_dir, 'results.json'), 'w'), ensure_ascii=False, indent=1)
     print(f"results: {out_dir}/results.json")
 

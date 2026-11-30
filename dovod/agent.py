@@ -86,7 +86,7 @@ def where(it):
 
 # ------------------------------------------------------------------------------------------ context --
 
-def cmd_context(path, name, budget=None):
+def cmd_context(path, name, budget=None, with_callers=False):
     from .cli import analyse, report
 
     res = analyse(path, probe=Every())
@@ -185,6 +185,12 @@ def cmd_context(path, name, budget=None):
         sections.append((f"who calls `{name}` ({len(direct)} function(s)) — call sites", sl, False))
     elif name != 'main':
         sections.append(("who calls it", [f"nobody calls `{name}`" + (" (only its examples run it)" if it.exs else '')], False))
+    if with_callers:   # a change of signature/name must rewrite them: give their whole code now, not on a second request
+        for c in direct:
+            g = ck.fns[c].node
+            st = rep.get(c)
+            sections.append((f"caller `{c}` in full — {where(g)}–{g.end_line}" + (f": {status_line(st)}" if st else ''),
+                             item_text(g).splitlines(), False))
 
     # what a change touches
     il = []

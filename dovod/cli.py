@@ -689,9 +689,10 @@ USAGE = """dovod — a language where code carries its evidence
                                 claims shown for EVERY input (give, need at calls, no index/division trap,
                                 loops end), counterexamples run to confirm them; needs the Z3 solver
   dovod card  FILE              interface only (signatures, contracts, examples) for another agent
-  dovod context FILE NAME [--budget TOKENS]
+  dovod context FILE NAME [--callers] [--budget TOKENS]
                                 before changing one function: its code, contracts of what it calls, the types it
-                                uses, the exact lines that call it, which examples will recheck it — nothing else
+                                uses, the exact lines that call it, which examples will recheck it — nothing else;
+                                --callers: also the whole code of every direct caller (to change a signature or name)
   dovod replace FILE NEW.dv [--base SHA] [--dry] [--drop NAME] [--allow-errors] [--strength] [--json]
                                 put every fn/record/enum/const of NEW.dv into FILE by name (replace or add; `-` =
                                 stdin), check the result in memory and write only if it passes; says what changed
@@ -887,7 +888,7 @@ def main(argv=None):
     if cmd == 'context' and len(a) >= 2:
         from .agent import cmd_context
         bud = int(a[a.index('--budget') + 1]) if '--budget' in a else None
-        return cmd_context(a[0], a[1], bud)
+        return cmd_context(a[0], a[1], bud, with_callers='--callers' in a)
     if cmd == 'replace' and len(a) >= 2:
         from .agent import cmd_replace
         drops = [a[i + 1] for i, x in enumerate(a) if x == '--drop' and i + 1 < len(a)]

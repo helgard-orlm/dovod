@@ -9,6 +9,8 @@ out=$(bin/dovod context "$D/p.dv" greet)
 echo "$out" | grep -q "^fn greet(name: Text) -> Text" || { echo "FAIL: context: no source of greet"; fail=1; }
 echo "$out" | grep -q "p.dv:16 in \`main\`: print(greet(a\[0\]))" || { echo "FAIL: context: call site in main"; fail=1; }
 echo "$out" | grep -q "self-checked, examples 2/2" || { echo "FAIL: context: status"; fail=1; }
+bin/dovod context "$D/p.dv" greet --callers | grep -q "^// --- caller .main. in full" || { echo "FAIL: context --callers"; fail=1; }
+bin/dovod context "$D/p.dv" greet | grep -q "in full" && { echo "FAIL: context without --callers shows callers in full"; fail=1; }
 bin/dovod context "$D/p.dv" gret 2>&1 | grep -q "did you mean .greet." || { echo "FAIL: context: unknown name hint"; fail=1; }
 # a wrong change: example fails -> not written, file untouched
 out=$(bin/dovod replace "$D/p.dv" tests/agent/two.dv 2>&1) && { echo "FAIL: replace: wrong change passed"; fail=1; }
