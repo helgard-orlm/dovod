@@ -1,0 +1,20 @@
+// a mutant of `zeros` (removed `left = left / 2`) doubles `piece` forever: it must be stopped by the
+// memory cap for mutants, not by the OS killing the whole test program (strength then went missing)
+fn zeros(n: Int) -> Text
+  need n >= 0
+  ex zeros(3) == from_byte(0) + from_byte(0) + from_byte(0)
+  ex len(zeros(512)) == 512
+  ex zeros(0) == ""
+{
+  var t = ""
+  var piece = from_byte(0)
+  var left = n
+  while left > 0 {
+    if left % 2 == 1 {
+      t = t + piece
+    }
+    left = left / 2
+    piece = piece + piece
+  }
+  return t
+}

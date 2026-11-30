@@ -398,6 +398,9 @@ def report(res, as_json, quiet_ok=False):
             print(f"strength: the examples notice {kl} of {mt} small changes to the code"
                   + (f" — `dovod weak` lists the {mt - kl} they miss" if kl < mt else '')
                   + (" (time limit hit: not all changes were tried)" if res.bm_partial else ''))
+        elif res.bm_partial:
+            print("strength: not measured — the strength phase stopped before any result (time limit, or the test "
+                  "program was killed: out of memory?)")
         pl = proof_line(res)
         if pl:
             print(pl)

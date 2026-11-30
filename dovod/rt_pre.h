@@ -90,7 +90,17 @@ static _Noreturn void dv_trap_idx(int64_t i, int64_t n, const char* loc) {
     snprintf(b, sizeof b, "index %s out of range (length %s)", dv_i64_str(s1 + 23, i), dv_i64_str(s2 + 23, n));
     dv_trap(b, loc);
 }
+/* strength phase: a changed body (mutant) may grow memory without bound (a removed `left = left / 2` turns
+   `piece = piece + piece` into endless doubling: 16 GB in 34 steps, faster than the step limit notices).
+   While a mutant runs, one allocation above dv_mut_cap traps — the change counts as noticed. */
+static int dv_mut_on = 0;
+static size_t dv_mut_cap = (size_t)256 << 20, dv_big = 0;
+static void dv_mem(size_t n) {
+    if (dv_mut_on) { if (n > dv_mut_cap) dv_trap("a changed body used too much memory", "mutant"); }
+    else if (n > dv_big) dv_big = n;
+}
 static void* dv_alloc(size_t n) {
+    dv_mem(n);
     void* p = malloc(n ? n : 1);
     if (!p) dv_trap("out of memory", "runtime");
     return p;
@@ -137,7 +147,7 @@ static dv_text dv_from_byte(int64_t b, const char* loc) { if (b < 0 || b > 255) 
 // ---- growable buffer (show, replace, join)
 typedef struct { char* p; size_t n, cap; } dv_buf;
 static void dv_buf_put(dv_buf* b, const char* s, size_t n) {
-    if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2; b->p = realloc(b->p, b->cap); if (!b->p) dv_trap("out of memory", "runtime"); }
+    if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2; dv_mem(b->cap); b->p = realloc(b->p, b->cap); if (!b->p) dv_trap("out of memory", "runtime"); }
     if (n) memcpy(b->p + b->n, s, n);
     b->n += n; b->p[b->n] = 0;
 }

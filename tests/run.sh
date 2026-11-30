@@ -220,6 +220,7 @@ if python3 -c 'import z3' 2>/dev/null; then  # proofs beyond examples (Z3 presen
 else
   echo "note: python3-z3 not installed — proofs not tested"
 fi
+DOVOD_PROOFS=0 bin/dovod check tests/strength_mem.dv 2>&1 | grep -q "notice 10 of 10" || { echo "FAIL: strength_mem.dv: memory-hungry mutant not stopped"; fail=1; }
 sh tests/agent.sh >/dev/null || { echo "FAIL: tests/agent.sh (run it for details)"; fail=1; }
 [ $fail = 0 ] && echo "all tests passed"
 exit $fail

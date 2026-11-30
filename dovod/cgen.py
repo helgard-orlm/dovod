@@ -206,7 +206,7 @@ class CGen:
                    f"if (!{self.eq(et, 'a.p[i]', 'b.p[i]')}) return false; return true;")
                 fn(f"void {X}_push({X}* a, {E} v)",
                    f"if (a->n == a->cap) {{ a->cap = a->cap ? a->cap * 2 : 4; "
-                   f"a->p = realloc(a->p, sizeof({E}) * (size_t)a->cap); if (!a->p) dv_trap(\"out of memory\", \"runtime\"); }} "
+                   f"dv_mem(sizeof({E}) * (size_t)a->cap); a->p = realloc(a->p, sizeof({E}) * (size_t)a->cap); if (!a->p) dv_trap(\"out of memory\", \"runtime\"); }} "
                    f"a->p[a->n++] = v;")
                 fn(f"void {X}_pop({X}* a, const char* loc)",
                    f"if (!a->n) dv_trap(\"pop from an empty list\", loc); a->n--; {self.free(et, 'a->p[a->n]')}")
@@ -319,7 +319,7 @@ class CGen:
            f"if ((m->used + 1) * 4 >= m->ns * 3) {{ int64_t ns = 8; while (ns * 3 <= (m->n + 1) * 8) ns *= 2; {X}_rehash(m, ns); }} "
            f"int64_t idx, sl = {X}_slot(m, key, &idx); "
            f"if (idx >= 0) {{ {vfree('m->v[idx]')} m->v[idx] = val; {KFREE.format('key')} return; }} "
-           f"if (m->n == m->cap) {{ m->cap = m->cap ? m->cap * 2 : 4; m->k = realloc(m->k, sizeof({K}) * (size_t)m->cap); "
+           f"if (m->n == m->cap) {{ m->cap = m->cap ? m->cap * 2 : 4; dv_mem((sizeof({K}) + sizeof({V})) * (size_t)m->cap); m->k = realloc(m->k, sizeof({K}) * (size_t)m->cap); "
            f"m->v = realloc(m->v, sizeof({V}) * (size_t)m->cap); if (!m->k || !m->v) dv_trap(\"out of memory\", \"runtime\"); }} "
            f"m->k[m->n] = key; m->v[m->n] = val; if (m->s[sl] == 0) m->used++; m->s[sl] = m->n + 1; m->n++;")
         fn(f"void {X}_remove({X}* m, {K} key)",
@@ -921,16 +921,17 @@ class CGen:
             main.append(f'for (int i = 0; i < {len(self.cov)}; i++) printf("COV\\t%d\\t%lld\\n", i, dv_cov[i]);')
             # body mutants: switch on one small change at a time; an example "notices" it if it stops passing
             main.append("fflush(stdout); dv_quiet = 1; clock_t t0 = clock();")
+            main.append("if (dv_big * 4 > dv_mut_cap) dv_mut_cap = dv_big * 4;")
             main.append(f"for (int m = 1; m <= {M}; m++) {{")
             main.append('  if ((double)(clock() - t0) / CLOCKS_PER_SEC > 20.0) { printf("BMSTOP\\t%d\\n", m); break; }')
             main.append("  int killed = 0, tried = 0;")
             main.append(f"  for (int i = 0; i < {E} && !killed; i++) {{")
             main.append("    if (!dv_exok[i] || !dv_touch[i][dv_bm_fn[m]]) continue;")
             main.append("    tried++; dv_bm = m; dv_fuel = dv_exsteps[i] * 10 + 100000; memset(dv_depth, 0, sizeof dv_depth);")
-            main.append("    if (!dv_try(i)) killed = 1;")
-            main.append("    dv_bm = 0;")
+            main.append("    dv_mut_on = 1; if (!dv_try(i)) killed = 1;")
+            main.append("    dv_bm = 0; dv_mut_on = 0;")
             main.append("  }")
-            main.append('  printf("BM\\t%d\\t%d\\t%d\\n", m, killed, tried);')
+            main.append('  printf("BM\\t%d\\t%d\\t%d\\n", m, killed, tried); fflush(stdout);')
             main.append("}")
             main.append("return 0; }")
             covdef = [f"static long long dv_cov[{len(self.cov) + 1}];", "#define DV_COV(i) (dv_cov[i]++)",
