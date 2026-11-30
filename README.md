@@ -144,6 +144,10 @@ bin/dovod run   examples/wordfreq.dv README.md
 bin/dovod build examples/bench.dv -o bench  # native binary
 bin/dovod trust tests/bad/evidence.dv       # the ledger
 bin/dovod card  examples/wordfreq.dv        # interface only, to hand to another agent
+bin/dovod context examples/sdcard.dv fix_plan   # before editing one function: its code, callees' contracts,
+                                                # types, exact call sites, which examples recheck it
+bin/dovod replace examples/hello.dv new.dv --base SHA   # put new.dv's definitions in by name;
+                                                # written only if the whole file still checks
 bin/dovod spec                              # the whole language
 tests/run.sh                                # compiler self-test (incl. ASan/UBSan/leak check)
 ```

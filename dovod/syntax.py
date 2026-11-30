@@ -305,6 +305,8 @@ class Parser:
                               PY_WORDS.get(tok.val) if tok.kind == 'id' else
                               ("statements live inside `fn main() uses io { ... }`" if tok.kind != 'nl' else None))
                 items.append(getattr(self, 'p_' + tok.val)())
+                if not hasattr(items[-1], 'end_line'):
+                    items[-1].end_line = self.t[self.i - 1].line   # `dovod context` / `replace` cut items by lines
             except DvError as ex:
                 # Report the first error of this item, then go on with the next item that starts a line:
                 # one error per item, so a habit repeated in several functions shows up in one round.

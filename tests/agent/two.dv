@@ -1,0 +1,16 @@
+// greets twice
+fn twice(s: Text) -> Text
+  ex twice("a") == "aa"
+{
+  return s + s
+}
+
+fn greet(name: Text) -> Text
+  ex greet("world") == "Hello, world!"
+  ex greet("") == "Hello, stranger!"
+{
+  if len(name) == 0 {
+    return "Hello, stranger!"
+  }
+  return "Hello, " + twice(name) + "!"
+}

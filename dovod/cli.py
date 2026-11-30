@@ -28,6 +28,9 @@ def find_module(name, root_path):
     return None
 
 
+OVERRIDE = {}   # realpath -> text: `dovod replace` checks a file as it WOULD be, without writing it
+
+
 def load(path):
     """Parse `path` and everything it `use`s (files and modules).
     Returns (items, modules): every item carries `.module` (a module name or None);
@@ -40,7 +43,7 @@ def load(path):
             return
         seen.add(real)
         try:
-            src = open(p, encoding='utf-8').read()
+            src = OVERRIDE[real] if real in OVERRIDE else open(p, encoding='utf-8').read()
         except OSError as ex:
             f, l, c = (at.file, at.line, at.col) if at else (shown, 1, 1)
             raise DvError(Diag('E-FILE', f, l, c, f"cannot read `{shown}`: {ex.strerror}"))
@@ -683,6 +686,13 @@ USAGE = """dovod — a language where code carries its evidence
                                 claims shown for EVERY input (give, need at calls, no index/division trap,
                                 loops end), counterexamples run to confirm them; needs the Z3 solver
   dovod card  FILE              interface only (signatures, contracts, examples) for another agent
+  dovod context FILE NAME [--budget TOKENS]
+                                before changing one function: its code, contracts of what it calls, the types it
+                                uses, the exact lines that call it, which examples will recheck it — nothing else
+  dovod replace FILE NEW.dv [--base SHA] [--dry] [--drop NAME] [--allow-errors] [--strength] [--json]
+                                put every fn/record/enum/const of NEW.dv into FILE by name (replace or add; `-` =
+                                stdin), check the result in memory and write only if it passes; says what changed
+                                (--strength: also measure the examples' strength — slower)
   dovod spec                    print the whole language spec (fits in one context window)
   dovod modules                 list the modules (`use NAME`); `dovod spec NAME` prints a module's page,
                                 `dovod spec modules` — how to write one
@@ -695,12 +705,13 @@ KIND_WORD = {'give': 'give', 'need': 'need at a call', 'index': 'index in range'
              'trap': 'trap unreachable'}
 
 
-def run_proofs(res):
-    """Proofs beyond examples (dovod/prove.py). Needs Z3; without it res.proof stays None."""
+def run_proofs(res, only=None):
+    """Proofs beyond examples (dovod/prove.py). Needs Z3; without it res.proof stays None.
+    only = a set of function names to prove (default: every function of the program itself)."""
     res.proof = None
     if provemod.z3 is None or res.ck is None or not res.ok or os.environ.get('DOVOD_PROOFS') == '0':
         return
-    own = {f['name'] for f in res.fns if not f['module']}
+    own = {f['name'] for f in res.fns if not f['module'] and (only is None or f['name'] in only)}
     p = provemod.prove(res.ck, only=own, budget=PROOF_BUDGET)
     res.proof = p
     by = {f['name']: f for f in res.fns}
@@ -870,6 +881,16 @@ def main(argv=None):
                     print(f"{n.ljust(10)} {doc}")
         print("\n`dovod spec NAME` prints a module's page; `dovod spec modules` — how to write one.")
         return 0
+    if cmd == 'context' and len(a) >= 2:
+        from .agent import cmd_context
+        bud = int(a[a.index('--budget') + 1]) if '--budget' in a else None
+        return cmd_context(a[0], a[1], bud)
+    if cmd == 'replace' and len(a) >= 2:
+        from .agent import cmd_replace
+        drops = [a[i + 1] for i, x in enumerate(a) if x == '--drop' and i + 1 < len(a)]
+        return cmd_replace(a[0], a[1], base=a[a.index('--base') + 1] if '--base' in a else None,
+                           dry='--dry' in a, allow_errors='--allow-errors' in a, drops=drops, as_json='--json' in a,
+                           strength='--strength' in a)
     if cmd not in ('check', 'run', 'build', 'trust', 'card', 'weak', 'prove') or not a:
         print(USAGE, file=sys.stderr)
         return 2

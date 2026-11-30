@@ -220,5 +220,6 @@ if python3 -c 'import z3' 2>/dev/null; then  # proofs beyond examples (Z3 presen
 else
   echo "note: python3-z3 not installed — proofs not tested"
 fi
+sh tests/agent.sh >/dev/null || { echo "FAIL: tests/agent.sh (run it for details)"; fail=1; }
 [ $fail = 0 ] && echo "all tests passed"
 exit $fail

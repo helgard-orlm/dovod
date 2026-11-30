@@ -1,0 +1,9 @@
+fn greet(name: Text, mark: Text) -> Text
+  ex greet("world", "!") == "Hello, world!"
+  ex greet("", "?") == "Hello, stranger?"
+{
+  if len(name) == 0 {
+    return "Hello, stranger" + mark
+  }
+  return "Hello, " + name + mark
+}
