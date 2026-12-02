@@ -1,0 +1,374 @@
+// Довод-плеер — a small music player for Windows, in the spirit of the classic small players.
+// Build:  dovod build examples/amp/amp.dv --target win64 -o amp.exe     (or --target win32)
+// Use:    amp.exe [FILES / FOLDERS / PLAYLISTS...], or drag them into the window, or press L.
+//
+// Windows decodes the files (Media Foundation: mp3, aac/m4a, flac, wav, wma, …) and plays the sound
+// (WASAPI) through the `audio` module; everything in between is Dovod: the 10-band equalizer with
+// its limiter, volume and balance, the spectrum (FFT 512, 75 bands, 12 per octave) and the scope,
+// the playlist (m3u / m3u8 / pls) and the tags (ID3v1, ID3v2, FLAC). The window is drawn by
+// `canvas`. The arrangement and the numbers were taken from Winamp 5.9 with /rex (see
+// ~/research/winamp_rex/NOTES.md) — its structure, not its code, its name or its look.
+//
+// The decisions are pure and live in ui.dv (with examples); this file only moves sound and files.
+// Settings and the playlist are kept in %APPDATA%/DovodPlayer.
+use audio
+use canvas
+use files
+use proc
+use "ui.dv"
+
+const lead_ms: Int = 200          // how much sound to keep queued ahead of the speakers
+const chunk: Int = 1024           // frames decoded at a time
+const frame_ms: Int = 33          // redraw this often while something moves (about 30 frames a second); else 4 a second
+
+// the sound side: what is open and the filter's memory
+record Eng {
+  h: Int                // decoder handle; 0 = nothing open
+  rate: Int
+  chans: Int
+  out_rate: Int         // the rate the speakers are open at; 0 = closed
+  ended: Bool           // the decoder reached the end of the file
+  eq: Eq
+  mem: List[Float]
+  hist: List[Float]     // the last decoded sound (L+R, after the equalizer), for the spectrum
+  hist_end: Int         // the track frame just after hist's last sample
+}
+record Both { e: Eng, m: Model }
+
+fn new_eng(m: Model) -> Eng
+  ex new_eng(new_model()).h == 0
+  ex len(new_eng(new_model()).mem) == 82
+{
+  return Eng(h: 0, rate: 0, chans: 0, out_rate: 0, ended: false, eq: eq_make(44100, m.iso, m.sliders, m.eq_on, m.limiter),
+             mem: eq_mem(2), hist: [], hist_end: 0)
+}
+
+// the 512 samples that are being heard at track frame `played` (zeros where there is no sound yet)
+fn heard(e: Eng, played: Int) -> List[Float]
+  ex heard(new_eng(new_model()), 100) == zeros(512)
+  ex heard(new_eng(new_model()) with { hist: with_bin(zeros(1000), 999, 1.0), hist_end: 1000 }, 1000)[511] == 1.0
+  ex heard(new_eng(new_model()) with { hist: with_bin(zeros(1000), 599, 1.0), hist_end: 1000 }, 600)[511] == 1.0
+  ex heard(new_eng(new_model()) with { hist: with_bin(zeros(1000), 999, 1.0), hist_end: 1000 }, 5000)[511] == 1.0
+{
+  let end = min(played, e.hist_end)
+  let first = e.hist_end - len(e.hist)
+  let at = end - 512 - first
+  if at < 0 {
+    return zeros(512)
+  }
+  return slice(e.hist, at, at + 512)
+}
+
+// ---------------------------------------------------------------- files
+
+fn read_tags(path: Text, table: List[Int]) -> Tags uses fs_read {
+  let head = or_else(files_read_part(path, 0, 10), "")
+  if len(head) >= 4 and slice(head, 0, 4) == "fLaC" {
+    return flac_tags(or_else(files_read_part(path, 0, 262144), ""))
+  }
+  var v2 = no_tags()
+  if len(head) == 10 and slice(head, 0, 3) == "ID3" {
+    v2 = id3v2(or_else(files_read_part(path, 0, min(synchsafe(head, 6) + 10, 1048576)), ""), table)
+  }
+  return tags_merge(v2, id3v1(or_else(files_read_part(path, -128, 128), ""), table))
+}
+
+fn entry_for(path: Text, table: List[Int]) -> Entry uses fs_read {
+  let t = read_tags(path, table)
+  var title = ""
+  if t.title != "" {
+    title = display_title(t, path)
+  }
+  return Entry(path: slashes(path), title: title, secs: -1)
+}
+
+// files, folders (everything playable below them, sorted) and playlists, in the order given
+fn entries_for(paths: List[Text], table: List[Int]) -> List[Entry] uses fs_read {
+  var out: List[Entry] = []
+  let here = files_cwd()
+  for given in paths {
+    let p = path_join(here, given)
+    if files_is_dir(p) {
+      for r in files_walk(p) {
+        if is_sound(r) {
+          out.push(entry_for(path_join(p, r), table))
+        }
+      }
+    } else if is_playlist(p) {
+      let raw = or_else(read_file(p), "")
+      var xs = m3u_parse(raw, p, table)
+      if path_ext(p) == "pls" {
+        xs = pls_parse(raw, p, table)
+      }
+      for x in xs {
+        if x.title == "" and not contains(x.path, "://") {
+          out.push(entry_for(x.path, table))
+        } else {
+          out.push(x)
+        }
+      }
+    } else if is_sound(p) {
+      out.push(entry_for(p, table))
+    }
+  }
+  return out
+}
+
+fn settings_dir() -> Text uses env, fs_write {
+  let base = slashes(or_else(proc_env("APPDATA"), "."))
+  let d = base + "/DovodPlayer"
+  if files_mkdir(d) {
+    return d
+  }
+  return "."
+}
+
+fn load(m: Model, dir: Text, table: List[Int]) -> Model uses fs_read {
+  let list = m3u_parse(or_else(read_file(dir + "/playlist.m3u8"), ""), dir + "/playlist.m3u8", table)
+  return settings_apply(m with { list: list }, or_else(read_file(dir + "/settings.txt"), ""))
+}
+
+fn save(m: Model, dir: Text) uses fs_write {
+  let _a = write_file(dir + "/playlist.m3u8", m3u_write(m.list))
+  let _b = write_file(dir + "/settings.txt", settings_text(m))
+}
+
+// ---------------------------------------------------------------- sound
+
+fn stop_sound(e: Eng) -> Eng uses audio {
+  if e.h != 0 {
+    audio_close(e.h)
+  }
+  if e.out_rate > 0 {
+    audio_out_flush(0)
+  }
+  return e with { h: 0, ended: false, hist: [], hist_end: 0 }
+}
+
+// open entry `at` and start it; on failure try the following entries (at most all of them once)
+fn play_at(e0: Eng, m0: Model, first: Int, rnd: Int) -> Both uses audio, canvas {
+  let e = stop_sound(e0)
+  var m = m0
+  var at = first
+  var tries = 0
+  while tries < len(m.list) and tries < 50 {
+    if at < 0 or at >= len(m.list) {
+      return Both(e: e, m: m with { state: st_stop, pos: 0 })
+    }
+    let path = m.list[at].path
+    let h = audio_open(path)
+    if h != 0 {
+      let info = audio_info(h)
+      if info.rate >= 4000 and info.channels >= 1 and info.channels <= 8 {
+        var ok = true
+        if e.out_rate != info.rate {
+          ok = audio_out_open(info.rate, 2)
+        } else {
+          audio_out_flush(0)
+        }
+        if not ok {
+          audio_close(h)
+          canvas_title("Довод-плеер")
+          return Both(e: e with { out_rate: 0 }, m: note(m with { state: st_stop, pos: 0 }, "Звук не открылся: " + audio_error()))
+        }
+        audio_out_pause(false)
+        let m2 = opened(m, at, info.rate, info.channels, info.ms)
+        canvas_title(entry_title(m2.list[at]) + " — Довод-плеер")
+        return Both(e: Eng(h: h, rate: info.rate, chans: info.channels, out_rate: info.rate, ended: false,
+                           eq: eq_make(info.rate, m.iso, m.sliders, m.eq_on, m.limiter), mem: eq_mem(2), hist: [], hist_end: 0), m: m2)
+      }
+      audio_close(h)
+    }
+    m = set_length(note(m, "Не открылся: " + path_name(path)), at, -1)
+    m = m with { cur: at }
+    at = next_index(m, 1, rnd + tries)
+    tries = tries + 1
+  }
+  return Both(e: e, m: m with { state: st_stop, pos: 0 })
+}
+
+// keep about lead_ms of sound queued
+fn feed(e0: Eng, m: Model) -> Eng uses audio {
+  if e0.h == 0 or e0.ended or m.state != st_play or e0.out_rate == 0 {
+    return e0
+  }
+  var e = e0
+  let lead = e.rate * lead_ms / 1000
+  var blocks = 0
+  while blocks < 8 and audio_out_buffered() < lead {
+    let n = min(chunk, audio_out_free())
+    if n < 64 {
+      break
+    }
+    let xs = audio_read(e.h, n)
+    if len(xs) == 0 {
+      return e with { ended: true }
+    }
+    let st = to_stereo(slice(xs, 0, len(xs) - len(xs) % e.chans), e.chans)
+    let r = eq_run(e.eq, e.mem, st, 2)
+    let _ok = audio_out_write(volume_apply(r.out, m.vol, m.bal))
+    let mono = mono_sum(r.out)
+    var hist = e.hist + mono
+    let keep = max(e.rate, 8192)
+    if len(hist) > keep + 8192 {
+      hist = slice(hist, len(hist) - keep, len(hist))
+    }
+    e = e with { mem: r.mem, hist: hist, hist_end: e.hist_end + len(mono) }
+    blocks = blocks + 1
+  }
+  return e
+}
+
+fn run(e0: Eng, m0: Model, c: Cmd, table: List[Int], rnd: Int) -> Both uses audio, canvas, fs_read, fs_write {
+  match c {
+    CPlay(at) => { return play_at(e0, m0, at, rnd) }
+    CPause(on) => {
+      if e0.out_rate > 0 {
+        audio_out_pause(on)
+      }
+      return Both(e: e0, m: m0)
+    }
+    CStop => {
+      canvas_title("Довод-плеер")
+      return Both(e: stop_sound(e0), m: m0)
+    }
+    CSeek(ms) => {
+      if e0.h == 0 {
+        return Both(e: e0, m: m0)
+      }
+      let _ok = audio_seek(e0.h, ms)
+      audio_out_flush(ms)
+      return Both(e: e0 with { ended: false, mem: eq_mem(2), hist: [], hist_end: ms * e0.rate / 1000 }, m: m0)
+    }
+    CEq => {
+      return Both(e: e0 with { eq: eq_make(max(e0.rate, 8000), m0.iso, m0.sliders, m0.eq_on, m0.limiter) }, m: m0)
+    }
+    CPickFiles => { return add(e0, m0, canvas_pick(true, sound_filter), m0.state == st_stop, table, rnd) }
+    CPickFolder => {
+      match canvas_pick_folder() {
+        some(d) => { return add(e0, m0, [d], m0.state == st_stop, table, rnd) }
+        none => { return Both(e: e0, m: m0) }
+      }
+    }
+    CSavePlaylist => {
+      match canvas_pick_save("плейлист.m3u8", save_filter) {
+        none => { return Both(e: e0, m: m0) }
+        some(p) => {
+          var text = m3u_write(m0.list)
+          if path_ext(p) == "pls" {
+            text = pls_write(m0.list)
+          }
+          if write_file(p, text) {
+            return Both(e: e0, m: note(m0, "Сохранено: " + path_name(p)))
+          }
+          return Both(e: e0, m: note(m0, "Не сохранилось: " + path_name(p)))
+        }
+      }
+    }
+    CSize(h) => {
+      canvas_resize(pw, h)
+      return Both(e: e0, m: m0)
+    }
+    CAdd(paths, play) => { return add(e0, m0, paths, play, table, rnd) }
+  }
+}
+
+fn add(e: Eng, m: Model, paths: List[Text], play: Bool, table: List[Int], rnd: Int) -> Both uses audio, canvas, fs_read {
+  if len(paths) == 0 {
+    return Both(e: e, m: m)
+  }
+  let first = len(m.list)
+  let xs = entries_for(paths, table)
+  let m2 = added(m, xs)
+  if play and len(xs) > 0 {
+    return play_at(e, m2, first, rnd)
+  }
+  return Both(e: e, m: m2)
+}
+
+// ---------------------------------------------------------------- the loop
+
+fn main() uses io, env, clock, rand, fs_read, fs_write, audio, canvas {
+  let table = cp1251_table()
+  let dir = settings_dir()
+  var m = load(new_model(), dir, table)
+  if not canvas_open("Довод-плеер", pw, win_h(m)) {
+    print("не удалось открыть окно")
+    return
+  }
+  var e = new_eng(m)
+  m = m with { now: now_ms(), state: st_stop }
+  let start = args()
+  if len(start) > 0 {
+    let b = add(e, m, start, true, table, rand_int(0, 1000000))
+    e = b.e
+    m = b.m
+  }
+  let fft = fft_make(512)
+  var last_draw = 0
+  var last_scan = 0
+  var dirty = true
+  while not m.quit {
+    let ev = canvas_next(10)
+    let now = now_ms()
+    m = m with { now: now }
+    if ev != CanvasTick {
+      let s = on_event(m, ev, rand_int(0, 1000000))
+      m = s.m
+      for c in s.cmds {
+        let b = run(e, m, c, table, rand_int(0, 1000000))
+        e = b.e
+        m = b.m
+      }
+      dirty = true
+    }
+    e = feed(e, m)
+    // the end of a track: everything decoded and heard
+    if e.h != 0 and e.ended and m.state == st_play and audio_out_buffered() == 0 {
+      let g = go(m, 1, rand_int(0, 1000000))
+      m = g.m
+      for c in g.cmds {
+        let b = run(e, m, c, table, rand_int(0, 1000000))
+        e = b.e
+        m = b.m
+      }
+    }
+    if dirty or now - last_draw >= frame_ms and moving(m) or now - last_draw >= 250 {
+      var bands = zeros(19)
+      var scope = zeros(75)
+      var pos = m.pos
+      if e.h != 0 and m.state != st_stop {
+        pos = audio_out_pos()
+        if m.state == st_play {
+          let win = heard(e, pos * e.rate / 1000)
+          bands = bars_thick(spectrum_bands(fft, fft_mags(fft, win)))
+          scope = scope_points(win, 75)
+        }
+      }
+      m = frame(m, pos, now, bands, scope)
+      canvas_show(view(m))
+      last_draw = now
+      dirty = false
+    }
+    // learn unknown lengths in the background, one file at a time
+    if now - last_scan >= 120 {
+      let i = unknown_length(m)
+      if i >= 0 {
+        let h = audio_open(m.list[i].path)
+        if h != 0 {
+          m = set_length(m, i, max(audio_info(h).ms, 0))
+          audio_close(h)
+        } else {
+          m = set_length(m, i, -1)
+        }
+      }
+      last_scan = now
+    }
+  }
+  save(m, dir)
+  e = stop_sound(e)
+  if e.out_rate > 0 {
+    audio_out_close()
+  }
+  canvas_close()
+}

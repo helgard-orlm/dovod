@@ -96,7 +96,7 @@ static void dv_crender(void) {
                 HGDIOBJ old = SelectObject(dv_cmem, dv_cfont(size, flags));
                 SetTextColor(dv_cmem, dv_crgb(o[5]));
                 RECT r = {x, y, dv_cs(o[1] + o[3]), dv_cs(o[2] + o[4])};
-                UINT how = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | ((flags & 2) ? DT_CENTER : ((flags & 4) ? DT_RIGHT : DT_LEFT));
+                UINT how = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | ((flags & 16) ? 0 : DT_END_ELLIPSIS) | ((flags & 2) ? DT_CENTER : ((flags & 4) ? DT_RIGHT : DT_LEFT));
                 DrawTextW(dv_cmem, dv_ctexts[ti], -1, &r, how);
                 SelectObject(dv_cmem, old); break;
             }
@@ -111,7 +111,14 @@ static void dv_cbackbuffer(void) {
     HDC wdc = GetDC(dv_cwin);
     if (!dv_cmem) dv_cmem = CreateCompatibleDC(wdc);
     if (dv_cbmp) { SelectObject(dv_cmem, dv_cbmp_old); DeleteObject(dv_cbmp); }
-    dv_cbmp = CreateCompatibleBitmap(wdc, w, h);
+    // a DIB section: drawing happens in our memory (fast everywhere, and under wine it does not
+    // turn every rectangle into a request to the X server)
+    BITMAPINFO bi = {0};
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = NULL;
+    dv_cbmp = CreateDIBSection(wdc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!dv_cbmp) dv_cbmp = CreateCompatibleBitmap(wdc, w, h);
     dv_cbmp_old = SelectObject(dv_cmem, dv_cbmp);
     ReleaseDC(dv_cwin, wdc);
     dv_cbw = w; dv_cbh = h;

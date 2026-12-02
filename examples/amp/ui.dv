@@ -1,0 +1,1635 @@
+// The player's decisions and its look — pure. `amp.dv` (main) only carries events in and commands out.
+// One window, three panels stacked like the classic small players: the main panel (275x116: clock,
+// spectrum, title, sliders, buttons), the equalizer (275x116) and the playlist (rows grow with the window).
+// The look is our own (graphite + green display); only the arrangement and the numbers follow Winamp 5.9.
+use canvas
+use "dsp.dv"
+use "plist.dv"
+
+const pw: Int = 275
+const main_h: Int = 116
+const eq_h: Int = 116
+const row_h: Int = 11
+const pl_extra: Int = 36          // playlist header + footer
+
+const st_stop: Int = 0
+const st_play: Int = 1
+const st_pause: Int = 2
+
+// colours
+const c_lcd: Int = 0x070d0a
+const c_lcd_line: Int = 0x24382c
+const c_green: Int = 0x52ff8a
+const c_dim: Int = 0x2b6b43
+const c_text: Int = 0xd8dde6
+const c_mut: Int = 0x8a93a3
+const c_top: Int = 0x363b47
+const c_bot: Int = 0x1a1d24
+const c_line: Int = 0x4a5160
+const c_btn_top: Int = 0x4b515f
+const c_btn_bot: Int = 0x262a33
+const c_sel: Int = 0x24456e
+const c_row: Int = 0x7fe0a0
+
+// clickable places
+const z_prev: Int = 1
+const z_play: Int = 2
+const z_pause: Int = 3
+const z_stop: Int = 4
+const z_next: Int = 5
+const z_open: Int = 6
+const z_eqb: Int = 7
+const z_plb: Int = 8
+const z_shuf: Int = 9
+const z_rep: Int = 10
+const z_seek: Int = 11
+const z_vol: Int = 12
+const z_bal: Int = 13
+const z_time: Int = 14
+const z_vis: Int = 15
+const z_eq_on: Int = 20
+const z_eq_lim: Int = 21
+const z_eq_iso: Int = 22
+const z_eq_pre: Int = 23
+const z_eq_flat: Int = 24
+const z_eqs: Int = 30             // 30..39 the bands, 40 the preamp
+const z_rows: Int = 50
+const z_scroll: Int = 51
+const z_addf: Int = 52
+const z_addd: Int = 53
+const z_del: Int = 54
+const z_clear: Int = 55
+const z_save: Int = 56
+
+const note_ms: Int = 1800
+const sound_filter: Text = "Звук и плейлисты|*.mp3;*.mp2;*.m4a;*.aac;*.flac;*.wav;*.wma;*.ogg;*.opus;*.aiff;*.aif;*.m3u;*.m3u8;*.pls|Все файлы|*.*"
+const save_filter: Text = "Плейлист M3U8|*.m3u8|Плейлист PLS|*.pls"
+const preset_names: Text = "Ровно|Бас+|Рок|Голос|Электро|Классика|Мягкий верх"
+
+record Model {
+  list: List[Entry]
+  cur: Int            // the entry being played; -1 = none
+  sel: Int            // the selected row
+  top: Int            // the first row shown
+  state: Int          // st_stop / st_play / st_pause
+  pos: Int            // ms into the track
+  dur: Int            // ms; 0 = unknown
+  rate: Int
+  chans: Int
+  vol: Int            // 0..100
+  bal: Int            // -100 (left) .. 100 (right)
+  sliders: List[Int]  // 10 bands then the preamp, 0..63 (0 = +12 dB, 31 = 0 dB, 63 = -12 dB)
+  eq_on: Bool
+  limiter: Bool
+  iso: Bool
+  preset: Int
+  shuffle: Bool
+  repeat: Bool
+  show_eq: Bool
+  show_pl: Bool
+  rows: Int
+  vis: Int            // 0 bars, 1 scope, 2 off
+  bars: Bars
+  scope: List[Float]
+  drag: Int           // the zone being dragged; 0 = none
+  drag_ms: Int        // where a seek drag points
+  frame: Int          // frames drawn (the title scrolls with it)
+  note: Text          // a short message shown instead of the title…
+  note_until: Int     // …until this time (ms)
+  remain: Bool        // the clock shows the time left
+  now: Int
+  quit: Bool
+}
+
+enum Cmd {
+  CPlay(at: Int)                        // open entry `at` and play it from the start
+  CPause(on: Bool)
+  CStop
+  CSeek(ms: Int)
+  CEq                                   // the equalizer settings changed
+  CPickFiles
+  CPickFolder
+  CSavePlaylist
+  CSize(h: Int)                         // the window's height (the width is fixed)
+  CAdd(paths: List[Text], play: Bool)   // add files, folders or playlists; play the first one added
+}
+
+record Step { m: Model, cmds: List[Cmd] }
+record Zone { id: Int, x: Int, y: Int, w: Int, h: Int }
+
+fn flat_sliders() -> List[Int]
+  ex len(flat_sliders()) == 11
+  ex flat_sliders()[10] == 31
+{
+  return [31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31]
+}
+
+fn new_model() -> Model
+  ex new_model().vol == 80
+  ex new_model().rows == 10
+{
+  return Model(list: [], cur: -1, sel: 0, top: 0, state: st_stop, pos: 0, dur: 0, rate: 0, chans: 0, vol: 80, bal: 0,
+               sliders: flat_sliders(), eq_on: true, limiter: true, iso: false, preset: 0, shuffle: false, repeat: true,
+               show_eq: true, show_pl: true, rows: 10, vis: 0, bars: bars_new(19), scope: zeros(75), drag: 0, drag_ms: 0,
+               frame: 0, note: "", note_until: 0, remain: false, now: 0, quit: false)
+}
+
+// a model with n entries "t0".."t{n-1}" of 100 s each (for examples)
+fn demo(n: Int) -> Model
+  need n >= 0
+  ex len(demo(3).list) == 3
+  ex demo(2).list[1] == Entry(path: "C:/m/t1.mp3", title: "t1", secs: 100)
+{
+  var xs: List[Entry] = []
+  for i in 0..n {
+    xs.push(Entry(path: "C:/m/t" + show(i) + ".mp3", title: "t" + show(i), secs: 100))
+  }
+  return new_model() with { list: xs }
+}
+
+fn clamp(x: Int, lo: Int, hi: Int) -> Int
+  need lo <= hi
+  give out >= lo and out <= hi
+  ex clamp(5, 0, 10) == 5
+  ex clamp(-5, 0, 10) == 0
+  ex clamp(50, 0, 10) == 10
+{
+  return min(max(x, lo), hi)
+}
+
+// ---------------------------------------------------------------- geometry
+
+fn eq_y(_m: Model) -> Int
+  ex eq_y(new_model()) == 116
+{
+  return main_h
+}
+
+fn pl_y(m: Model) -> Int
+  ex pl_y(new_model()) == 232
+  ex pl_y(new_model() with { show_eq: false }) == 116
+{
+  return main_h + if_int(m.show_eq, eq_h, 0)
+}
+
+fn pl_h(m: Model) -> Int
+  ex pl_h(new_model()) == 146
+{
+  return pl_extra + m.rows * row_h
+}
+
+fn win_h(m: Model) -> Int
+  ex win_h(new_model()) == 378
+  ex win_h(new_model() with { show_eq: false, show_pl: false }) == 116
+{
+  return pl_y(m) + if_int(m.show_pl, pl_h(m), 0)
+}
+
+fn zones(m: Model) -> List[Zone]
+  ex len(zones(new_model() with { show_eq: false, show_pl: false })) == 16
+  ex zones(new_model())[0] == Zone(id: z_prev, x: 6, y: 79, w: 23, h: 18)
+  ex len(zones(new_model())) == 16 + 16 + 7
+{
+  var zs = [Zone(id: z_prev, x: 6, y: 79, w: 23, h: 18), Zone(id: z_play, x: 31, y: 79, w: 23, h: 18),
+            Zone(id: z_pause, x: 56, y: 79, w: 23, h: 18), Zone(id: z_stop, x: 81, y: 79, w: 23, h: 18),
+            Zone(id: z_next, x: 106, y: 79, w: 23, h: 18), Zone(id: z_open, x: 136, y: 79, w: 23, h: 18),
+            Zone(id: z_eqb, x: 222, y: 81, w: 22, h: 14), Zone(id: z_plb, x: 247, y: 81, w: 22, h: 14),
+            Zone(id: z_shuf, x: 186, y: 2, w: 44, h: 10), Zone(id: z_rep, x: 233, y: 2, w: 36, h: 10),
+            Zone(id: z_seek, x: 6, y: 64, w: 263, h: 11), Zone(id: z_vol, x: 94, y: 45, w: 86, h: 11),
+            Zone(id: z_bal, x: 186, y: 45, w: 44, h: 11), Zone(id: z_eq_on, x: 236, y: 45, w: 30, h: 11),
+            Zone(id: z_time, x: 20, y: 16, w: 70, h: 22), Zone(id: z_vis, x: 12, y: 41, w: 76, h: 17)]
+  if m.show_eq {
+    let ey = eq_y(m)
+    zs = zs + [Zone(id: z_eq_on, x: 70, y: ey + 2, w: 26, h: 11), Zone(id: z_eq_lim, x: 99, y: ey + 2, w: 36, h: 11),
+               Zone(id: z_eq_iso, x: 138, y: ey + 2, w: 34, h: 11), Zone(id: z_eq_pre, x: 175, y: ey + 2, w: 60, h: 11),
+               Zone(id: z_eq_flat, x: 238, y: ey + 2, w: 31, h: 11)]
+    for i in 0..11 {
+      zs.push(Zone(id: z_eqs + i, x: slider_x(i) - 4, y: ey + 36, w: 17, h: 72))
+    }
+  }
+  if m.show_pl {
+    let py = pl_y(m)
+    let rh = m.rows * row_h
+    let by = py + 14 + rh + 5
+    zs = zs + [Zone(id: z_rows, x: 6, y: py + 14, w: 253, h: rh), Zone(id: z_scroll, x: 260, y: py + 14, w: 9, h: rh),
+               Zone(id: z_addf, x: 6, y: by, w: 46, h: 13), Zone(id: z_addd, x: 55, y: by, w: 46, h: 13),
+               Zone(id: z_del, x: 104, y: by, w: 40, h: 13), Zone(id: z_clear, x: 147, y: by, w: 48, h: 13),
+               Zone(id: z_save, x: 198, y: by, w: 52, h: 13)]
+  }
+  return zs
+}
+
+// equalizer slider i (0..9 bands, 10 preamp): the left edge of its knob
+fn slider_x(i: Int) -> Int
+  need i >= 0 and i <= 10
+  ex slider_x(10) == 12
+  ex slider_x(0) == 54
+  ex slider_x(9) == 252
+{
+  if i == 10 {
+    return 12
+  }
+  return 54 + i * 22
+}
+
+fn hit(zs: List[Zone], x: Int, y: Int) -> Int
+  ex hit(zones(new_model()), 10, 85) == z_prev
+  ex hit(zones(new_model()), 270, 115) == 0
+  ex hit(zones(new_model()), 58, 116 + 50) == z_eqs
+{
+  for z in zs {
+    if x >= z.x and x < z.x + z.w and y >= z.y and y < z.y + z.h {
+      return z.id
+    }
+  }
+  return 0
+}
+
+// ---------------------------------------------------------------- small helpers
+
+// a slider position 0..63 from a mouse y over the equalizer
+fn slider_value(m: Model, y: Int) -> Int
+  ex slider_value(new_model(), 116 + 38 + 2) == 0
+  ex slider_value(new_model(), 116 + 38 + 33) == 31
+  ex slider_value(new_model(), 500) == 63
+{
+  return clamp(y - (eq_y(m) + 38) - 2, 0, 63)
+}
+
+fn seek_ms(m: Model, x: Int) -> Int
+  ex seek_ms(new_model() with { dur: 263000 }, 6 + 100) == 100000
+  ex seek_ms(new_model() with { dur: 263000 }, 0) == 0
+  ex seek_ms(new_model() with { dur: 263000 }, 400) == 263000
+{
+  return clamp(x - 6, 0, 263) * m.dur / 263
+}
+
+fn with_slider(xs: List[Int], i: Int, v: Int) -> List[Int]
+  need i >= 0 and i < len(xs)
+  ex with_slider([1, 2, 3], 1, 9) == [1, 9, 3]
+{
+  var out = xs
+  out[i] = v
+  return out
+}
+
+fn note(m: Model, text: Text) -> Model
+  ex note(new_model() with { now: 1000 }, "hi").note_until == 2800
+  ex note(new_model(), "hi").note == "hi"
+{
+  return m with { note: text, note_until: m.now + note_ms }
+}
+
+fn step(m: Model) -> Step
+  ex step(new_model()).cmds == []
+  ex step(new_model() with { vol: 3 }).m.vol == 3
+{
+  return Step(m: m, cmds: [])
+}
+
+fn step1(m: Model, c: Cmd) -> Step
+  ex step1(new_model(), CStop).cmds == [CStop]
+  ex step1(new_model() with { vol: 3 }, CStop).m.vol == 3
+{
+  return Step(m: m, cmds: [c])
+}
+
+fn preset_sliders(i: Int) -> List[Int]
+  ex preset_sliders(0) == flat_sliders()
+  ex preset_sliders(1)[10] == 40
+  ex len(preset_sliders(6)) == 11
+  ex preset_sliders(3)[0] == 38
+  ex preset_sliders(4)[0] == 14
+  ex preset_sliders(5)[9] == 42
+  ex preset_sliders(99) == flat_sliders()
+{
+  if i == 1 {
+    return [10, 14, 20, 27, 31, 31, 31, 31, 31, 31, 40]
+  }
+  if i == 2 {
+    return [16, 20, 28, 36, 38, 34, 26, 20, 18, 18, 37]
+  }
+  if i == 3 {
+    return [38, 36, 33, 26, 20, 20, 24, 30, 34, 36, 36]
+  }
+  if i == 4 {
+    return [14, 18, 28, 34, 31, 28, 22, 18, 16, 16, 38]
+  }
+  if i == 5 {
+    return [31, 31, 31, 31, 31, 31, 38, 40, 40, 42, 31]
+  }
+  if i == 6 {
+    return [31, 31, 31, 31, 31, 34, 38, 42, 44, 46, 31]
+  }
+  return flat_sliders()
+}
+
+fn preset_name(i: Int) -> Text
+  ex preset_name(0) == "Ровно"
+  ex preset_name(6) == "Мягкий верх"
+  ex preset_name(7) == "Ровно"
+{
+  let names = split(preset_names, "|")
+  if i < 0 or i >= len(names) {
+    return names[0]
+  }
+  return names[i]
+}
+
+fn entry_title(e: Entry) -> Text
+  ex entry_title(Entry(path: "C:/a/Song.mp3", title: "", secs: -1)) == "Song"
+  ex entry_title(Entry(path: "C:/a/Song.mp3", title: "A - B", secs: -1)) == "A - B"
+{
+  if e.title != "" {
+    return e.title
+  }
+  return path_stem(e.path)
+}
+
+// the scroll position that keeps row i visible
+fn show_row(m: Model, i: Int) -> Model
+  ex show_row(demo(30), 15).top == 6
+  ex show_row(demo(30) with { top: 20 }, 3).top == 3
+  ex show_row(demo(30) with { top: 5 }, 7).top == 5
+{
+  var t = m.top
+  if i < t {
+    t = i
+  }
+  if i >= t + m.rows {
+    t = i - m.rows + 1
+  }
+  return m with { top: clamp(t, 0, max(len(m.list) - m.rows, 0)) }
+}
+
+fn scroll(m: Model, by: Int) -> Model
+  ex scroll(demo(30), 3).top == 3
+  ex scroll(demo(30), -3).top == 0
+  ex scroll(demo(30), 100).top == 20
+  ex scroll(demo(5), 3).top == 0
+{
+  return m with { top: clamp(m.top + by, 0, max(len(m.list) - m.rows, 0)) }
+}
+
+fn select(m: Model, i: Int) -> Model
+  ex select(demo(30), 40).sel == 29
+  ex select(demo(30), -2).sel == 0
+  ex select(demo(30), 12).top == 3
+  ex select(demo(0), 3).sel == 0
+{
+  if len(m.list) == 0 {
+    return m with { sel: 0 }
+  }
+  return show_row(m with { sel: clamp(i, 0, len(m.list) - 1) }, clamp(i, 0, len(m.list) - 1))
+}
+
+// the entry to go to from the current one; -1 = none (end of the list, no repeat). `rnd` is any random number.
+fn next_index(m: Model, dir: Int, rnd: Int) -> Int
+  need dir == 1 or dir == -1
+  ex next_index(demo(0), 1, 0) == -1
+  ex next_index(demo(3) with { cur: 0 }, 1, 0) == 1
+  ex next_index(demo(3) with { cur: 2, repeat: false }, 1, 0) == -1
+  ex next_index(demo(3) with { cur: 2 }, 1, 0) == 0
+  ex next_index(demo(3) with { cur: 0 }, -1, 0) == 2
+  ex next_index(demo(3) with { cur: 0, repeat: false }, -1, 0) == 0
+  ex next_index(demo(3) with { cur: -1, sel: 2 }, 1, 0) == 2
+  ex next_index(demo(5) with { cur: 1, shuffle: true }, 1, 7) == 0
+  ex next_index(demo(5) with { cur: 1, shuffle: true }, 1, -1) == 3
+{
+  let n = len(m.list)
+  if n == 0 {
+    return -1
+  }
+  if m.cur < 0 or m.cur >= n {
+    return clamp(m.sel, 0, n - 1)
+  }
+  if m.shuffle and n > 1 {
+    return (m.cur + 1 + abs(rnd) % (n - 1)) % n
+  }
+  let i = m.cur + dir
+  if i >= n {
+    if m.repeat {
+      return 0
+    }
+    return -1
+  }
+  if i < 0 {
+    if m.repeat {
+      return n - 1
+    }
+    return 0
+  }
+  return i
+}
+
+fn go(m: Model, dir: Int, rnd: Int) -> Step
+  need dir == 1 or dir == -1
+  ex go(demo(3) with { cur: 0 }, 1, 0).cmds == [CPlay(at: 1)]
+  ex go(demo(3) with { cur: 2, repeat: false }, 1, 0).cmds == [CStop]
+  ex go(demo(3) with { cur: 2, repeat: false, state: st_play }, 1, 0).m.state == st_stop
+{
+  let i = next_index(m, dir, rnd)
+  if i < 0 {
+    return step1(m with { state: st_stop, pos: 0 }, CStop)
+  }
+  return step1(m, CPlay(at: i))
+}
+
+// the play button: resume a pause, otherwise (re)start the current, the selected or the first entry
+fn press_play(m: Model) -> Step
+  ex press_play(demo(3) with { state: st_pause }).cmds == [CPause(on: false)]
+  ex press_play(demo(3) with { state: st_pause }).m.state == st_play
+  ex press_play(demo(3) with { sel: 2 }).cmds == [CPlay(at: 2)]
+  ex press_play(demo(3) with { cur: 1, sel: 2, state: st_play }).cmds == [CPlay(at: 1)]
+  ex press_play(demo(0)).cmds == [CPickFiles]
+{
+  if len(m.list) == 0 {
+    return step1(m, CPickFiles)
+  }
+  if m.state == st_pause {
+    return step1(m with { state: st_play }, CPause(on: false))
+  }
+  if m.cur >= 0 and m.cur < len(m.list) {
+    return step1(m, CPlay(at: m.cur))
+  }
+  return step1(m, CPlay(at: clamp(m.sel, 0, len(m.list) - 1)))
+}
+
+fn press_pause(m: Model) -> Step
+  ex press_pause(demo(1) with { state: st_play }).cmds == [CPause(on: true)]
+  ex press_pause(demo(1) with { state: st_pause }).cmds == [CPause(on: false)]
+  ex press_pause(demo(1)).cmds == []
+{
+  if m.state == st_play {
+    return step1(m with { state: st_pause }, CPause(on: true))
+  }
+  if m.state == st_pause {
+    return step1(m with { state: st_play }, CPause(on: false))
+  }
+  return step(m)
+}
+
+fn seek_by(m: Model, ms: Int) -> Step
+  ex seek_by(new_model() with { state: st_play, pos: 10000, dur: 60000 }, 5000).cmds == [CSeek(ms: 15000)]
+  ex seek_by(new_model() with { state: st_play, pos: 2000, dur: 60000 }, -5000).cmds == [CSeek(ms: 0)]
+  ex seek_by(new_model() with { state: st_play, pos: 58000, dur: 60000 }, 5000).cmds == [CSeek(ms: 59000)]
+  ex seek_by(new_model(), 5000).cmds == []
+  ex seek_by(new_model() with { state: st_play, pos: 2000, dur: 60000 }, 5000).m.pos == 7000
+{
+  if m.state == st_stop or m.dur <= 0 {
+    return step(m)
+  }
+  let to = clamp(m.pos + ms, 0, max(m.dur - 1000, 0))
+  return step1(m with { pos: to }, CSeek(ms: to))
+}
+
+fn set_volume(m: Model, v: Int) -> Model
+  ex set_volume(new_model(), 120).vol == 100
+  ex set_volume(new_model(), 42).note == "Громкость 42%"
+{
+  let nv = clamp(v, 0, 100)
+  return note(m with { vol: nv }, "Громкость " + show(nv) + "%")
+}
+
+fn set_balance(m: Model, b: Int) -> Model
+  ex set_balance(new_model(), 4).bal == 0
+  ex set_balance(new_model(), -40).note == "Баланс: левее 40%"
+  ex set_balance(new_model(), 60).note == "Баланс: правее 60%"
+  ex set_balance(new_model(), 2).note == "Баланс: по центру"
+{
+  var nb = clamp(b, -100, 100)
+  if abs(nb) < 6 {
+    nb = 0
+  }
+  var t = "по центру"
+  if nb < 0 {
+    t = "левее " + show(-nb) + "%"
+  } else if nb > 0 {
+    t = "правее " + show(nb) + "%"
+  }
+  return note(m with { bal: nb }, "Баланс: " + t)
+}
+
+fn set_slider(m: Model, i: Int, v: Int) -> Step
+  need i >= 0 and i <= 10
+  ex set_slider(new_model(), 0, 0).m.sliders[0] == 0
+  ex set_slider(new_model(), 0, 0).m.note == "70 Гц: +12.0 дБ"
+  ex set_slider(new_model(), 10, 47).m.note == "Предусиление: -6.0 дБ"
+  ex set_slider(new_model() with { iso: true }, 1, 31).m.note == "62 Гц: 0.0 дБ"
+  ex set_slider(new_model(), 0, 0).cmds == [CEq]
+  ex set_slider(new_model() with { sliders: [] }, 0, 0).cmds == []
+{
+  if i >= len(m.sliders) {
+    return step(m)
+  }
+  let db = eq_slider_db(v)
+  var name = "Предусиление"
+  if i < 10 {
+    name = hz_label(eq_freqs(m.iso)[i], " Гц", " кГц")
+  }
+  return step1(note(m with { sliders: with_slider(m.sliders, i, v) }, name + ": " + db_text(db) + " дБ"), CEq)
+}
+
+fn db_text(db: Float) -> Text
+  ex db_text(12.0) == "+12.0"
+  ex db_text(-6.0) == "-6.0"
+  ex db_text(0.0) == "0.0"
+  ex db_text(0.375) == "+0.4"
+  ex db_text(-0.375) == "-0.4"
+{
+  let tenths = trunc(abs(db) * 10.0 + 0.5)
+  var sign = ""
+  if db > 0.0 and tenths > 0 {
+    sign = "+"
+  } else if db < 0.0 and tenths > 0 {
+    sign = "-"
+  }
+  return sign + show(tenths / 10) + "." + show(tenths % 10)
+}
+
+// 70 -> "70 Гц", 1000 -> "1 кГц", 12000 -> "12 кГц" (with the units given)
+fn hz_label(f: Float, hz: Text, khz: Text) -> Text
+  ex hz_label(70.0, " Гц", " кГц") == "70 Гц"
+  ex hz_label(16000.0, "", "к") == "16к"
+  ex hz_label(1000.0, "", "к") == "1к"
+{
+  let n = trunc(f + 0.5)
+  if n >= 1000 {
+    return show(n / 1000) + khz
+  }
+  return show(n) + hz
+}
+
+// remove the selected entry; the current one keeps playing but loses its place in the list
+fn remove_sel(m: Model) -> Model
+  ex len(remove_sel(demo(3) with { sel: 1 }).list) == 2
+  ex remove_sel(demo(3) with { sel: 1 }).list[1].title == "t2"
+  ex remove_sel(demo(3) with { sel: 1, cur: 2 }).cur == 1
+  ex remove_sel(demo(3) with { sel: 1, cur: 1 }).cur == -1
+  ex remove_sel(demo(3) with { sel: 2 }).sel == 1
+  ex remove_sel(demo(0)).list == []
+{
+  let n = len(m.list)
+  if n == 0 or m.sel < 0 or m.sel >= n {
+    return m
+  }
+  let xs = slice(m.list, 0, m.sel) + slice(m.list, m.sel + 1, n)
+  var cur = m.cur
+  if cur == m.sel {
+    cur = -1
+  } else if cur > m.sel {
+    cur = cur - 1
+  }
+  let m2 = m with { list: xs, cur: cur, sel: clamp(m.sel, 0, max(len(xs) - 1, 0)) }
+  return m2 with { top: clamp(m2.top, 0, max(len(xs) - m2.rows, 0)) }
+}
+
+fn row_at(m: Model, y: Int) -> Int
+  ex row_at(new_model(), 232 + 14 + 23) == 2
+  ex row_at(new_model() with { top: 5 }, 232 + 14) == 5
+{
+  return m.top + (y - pl_y(m) - 14) / row_h
+}
+
+fn scroll_to_y(m: Model, y: Int) -> Model
+  ex scroll_to_y(demo(30), 232 + 14 + 110).top == 20
+  ex scroll_to_y(demo(30), 0).top == 0
+  ex scroll_to_y(demo(5), 400).top == 0
+{
+  let span = max(m.rows * row_h, 1)
+  let extra = max(len(m.list) - m.rows, 0)
+  return m with { top: clamp((y - pl_y(m) - 14) * extra / span, 0, extra) }
+}
+
+// ---------------------------------------------------------------- events
+
+fn on_event(m: Model, ev: CanvasEv, rnd: Int) -> Step
+  ex on_event(demo(3), CanvasDown(x: 33, y: 85, right: false), 0).cmds == [CPlay(at: 0)]
+  ex on_event(demo(3), CanvasClosed, 0).m.quit
+  ex on_event(demo(3), CanvasDown(x: 33, y: 85, right: true), 0).cmds == []
+  ex on_event(demo(3), CanvasWheel(x: 100, y: 30, up: true), 0).m.vol == 85
+  ex on_event(demo(30), CanvasWheel(x: 100, y: 260, up: false), 0).m.top == 3
+  ex on_event(demo(3), CanvasDouble(x: 50, y: 232 + 14 + 12), 0).cmds == [CPlay(at: 1)]
+  ex on_event(demo(3), CanvasDouble(x: 50, y: 20), 0).cmds == []
+  ex on_event(demo(3), CanvasDrop(paths: ["C:/a.mp3"]), 0).cmds == [CAdd(paths: ["C:/a.mp3"], play: true)]
+  ex on_event(demo(3) with { state: st_play }, CanvasDrop(paths: ["C:/a.mp3"]), 0).cmds == [CAdd(paths: ["C:/a.mp3"], play: false)]
+  ex on_event(demo(3) with { drag: z_vol }, CanvasMove(x: 94 + 43, y: 0), 0).m.vol == 50
+  ex on_event(demo(3), CanvasMove(x: 94 + 43, y: 0), 0).m.vol == 80
+  ex on_event(demo(3) with { drag: z_seek, drag_ms: 5000, state: st_play, dur: 9000 }, CanvasUp(x: 0, y: 0), 0).cmds == [CSeek(ms: 5000)]
+  ex on_event(demo(3) with { drag: z_vol }, CanvasUp(x: 0, y: 0), 0).m.drag == 0
+  ex on_event(demo(3), CanvasSize(w: 275, h: 232 + 36 + 110 + 5), 0).m.rows == 10
+  ex on_event(demo(3), CanvasSize(w: 300, h: 232 + 36 + 220), 0).cmds == [CSize(h: 488)]
+  ex on_event(demo(3) with { show_pl: false }, CanvasSize(w: 300, h: 500), 0).cmds == [CSize(h: 232)]
+  ex on_event(demo(3), CanvasTick, 0).cmds == []
+  ex on_event(demo(3), CanvasKey(name: "V"), 0).cmds == [CStop]
+{
+  match ev {
+    CanvasDown(x, y, right) => {
+      if right {
+        return step(m)
+      }
+      return press(m, hit(zones(m), x, y), x, y, rnd)
+    }
+    CanvasMove(x, y) => {
+      if m.drag == 0 {
+        return step(m)
+      }
+      return drag_to(m, m.drag, x, y)
+    }
+    CanvasUp => {
+      if m.drag == z_seek {
+        return step1(m with { drag: 0, pos: m.drag_ms }, CSeek(ms: m.drag_ms))
+      }
+      return step(m with { drag: 0 })
+    }
+    CanvasDouble(x, y) => {
+      if hit(zones(m), x, y) == z_rows {
+        let r = row_at(m, y)
+        if r >= 0 and r < len(m.list) {
+          return step1(m with { sel: r }, CPlay(at: r))
+        }
+      }
+      return step(m)
+    }
+    CanvasWheel(x, y, up) => {
+      let z = hit(zones(m), x, y)
+      if z == z_rows or z == z_scroll {
+        return step(scroll(m, if_int(up, -3, 3)))
+      }
+      return step(set_volume(m, m.vol + if_int(up, 5, -5)))
+    }
+    CanvasKey(name) => { return key(m, name, rnd) }
+    CanvasDrop(paths) => { return step1(m, CAdd(paths: paths, play: m.state == st_stop)) }
+    CanvasSize(h) => {
+      var m2 = m
+      if m.show_pl {
+        m2 = m with { rows: clamp((h - pl_y(m) - pl_extra) / row_h, 3, 60) }
+      }
+      return step1(m2, CSize(h: win_h(m2)))
+    }
+    CanvasClosed => { return step(m with { quit: true }) }
+    CanvasTick => { return step(m) }
+  }
+}
+
+fn press(m: Model, id: Int, x: Int, y: Int, rnd: Int) -> Step
+  ex press(demo(3) with { cur: 0 }, z_next, 0, 0, 0).cmds == [CPlay(at: 1)]
+  ex press(demo(3) with { cur: 1 }, z_prev, 0, 0, 0).cmds == [CPlay(at: 0)]
+  ex press(demo(3) with { state: st_play }, z_pause, 0, 0, 0).cmds == [CPause(on: true)]
+  ex press(demo(3) with { state: st_play }, z_stop, 0, 0, 0).cmds == [CStop]
+  ex press(demo(3), z_open, 0, 0, 0).cmds == [CPickFiles]
+  ex press(demo(3), z_eqb, 0, 0, 0).cmds == [CSize(h: 262)]
+  ex press(demo(3), z_plb, 0, 0, 0).cmds == [CSize(h: 232)]
+  ex press(demo(3), z_shuf, 0, 0, 0).m.shuffle
+  ex not press(demo(3), z_rep, 0, 0, 0).m.repeat
+  ex press(demo(3) with { state: st_play, dur: 263000 }, z_seek, 106, 0, 0).m.drag_ms == 100000
+  ex press(demo(3), z_seek, 106, 0, 0).m.drag == 0
+  ex press(demo(3), z_vol, 94 + 86, 0, 0).m.vol == 100
+  ex press(demo(3), z_bal, 186, 0, 0).m.bal == -100
+  ex press(demo(3), z_time, 0, 0, 0).m.remain
+  ex press(demo(3), z_vis, 0, 0, 0).m.vis == 1
+  ex press(demo(3) with { vis: 2 }, z_vis, 0, 0, 0).m.vis == 0
+  ex not press(demo(3), z_eq_on, 0, 0, 0).m.eq_on
+  ex not press(demo(3), z_eq_lim, 0, 0, 0).m.limiter
+  ex press(demo(3), z_eq_iso, 0, 0, 0).m.iso
+  ex press(demo(3), z_eq_pre, 0, 0, 0).m.sliders == preset_sliders(1)
+  ex press(demo(3) with { preset: 6 }, z_eq_pre, 0, 0, 0).m.preset == 0
+  ex press(demo(3) with { sliders: preset_sliders(2) }, z_eq_flat, 0, 0, 0).m.sliders == flat_sliders()
+  ex press(demo(3), z_eqs + 2, 0, 116 + 40, 0).m.sliders[2] == 0
+  ex press(demo(3), z_rows, 0, 232 + 14 + 23, 0).m.sel == 2
+  ex press(demo(3), z_rows, 0, 232 + 14 + 60, 0).m.sel == 0
+  ex press(demo(30), z_scroll, 0, 232 + 14 + 110, 0).m.top == 20
+  ex press(demo(3), z_addf, 0, 0, 0).cmds == [CPickFiles]
+  ex press(demo(3), z_addd, 0, 0, 0).cmds == [CPickFolder]
+  ex len(press(demo(3), z_del, 0, 0, 0).m.list) == 2
+  ex press(demo(3) with { state: st_play }, z_clear, 0, 0, 0).cmds == [CStop]
+  ex press(demo(3), z_clear, 0, 0, 0).m.list == []
+  ex press(demo(3), z_save, 0, 0, 0).cmds == [CSavePlaylist]
+  ex press(demo(3), z_play, 0, 0, 0).cmds == [CPlay(at: 0)]
+  ex press(demo(3), 0, 0, 0, 0).cmds == []
+{
+  if id == z_prev {
+    return go(m, -1, rnd)
+  }
+  if id == z_next {
+    return go(m, 1, rnd)
+  }
+  if id == z_play {
+    return press_play(m)
+  }
+  if id == z_pause {
+    return press_pause(m)
+  }
+  if id == z_stop {
+    return step1(m with { state: st_stop, pos: 0 }, CStop)
+  }
+  if id == z_open or id == z_addf {
+    return step1(m, CPickFiles)
+  }
+  if id == z_addd {
+    return step1(m, CPickFolder)
+  }
+  if id == z_save {
+    return step1(m, CSavePlaylist)
+  }
+  if id == z_eqb {
+    let m2 = m with { show_eq: not m.show_eq }
+    return step1(m2, CSize(h: win_h(m2)))
+  }
+  if id == z_plb {
+    let m3 = m with { show_pl: not m.show_pl }
+    return step1(m3, CSize(h: win_h(m3)))
+  }
+  if id == z_shuf {
+    return step(note(m with { shuffle: not m.shuffle }, if_text(m.shuffle, "По порядку", "Случайный порядок")))
+  }
+  if id == z_rep {
+    return step(note(m with { repeat: not m.repeat }, if_text(m.repeat, "Без повтора списка", "Повтор списка")))
+  }
+  if id == z_seek {
+    if m.state == st_stop or m.dur <= 0 {
+      return step(m)
+    }
+    return step(m with { drag: z_seek, drag_ms: seek_ms(m, x) })
+  }
+  if id == z_vol or id == z_bal or id == z_scroll or (id >= z_eqs and id <= z_eqs + 10) {
+    return drag_to(m with { drag: id }, id, x, y)
+  }
+  if id == z_time {
+    return step(m with { remain: not m.remain })
+  }
+  if id == z_vis {
+    return step(m with { vis: (m.vis + 1) % 3 })
+  }
+  if id == z_eq_on {
+    return step1(note(m with { eq_on: not m.eq_on }, if_text(m.eq_on, "Эквалайзер выключен", "Эквалайзер включён")), CEq)
+  }
+  if id == z_eq_lim {
+    return step1(note(m with { limiter: not m.limiter }, if_text(m.limiter, "Ограничитель выключен", "Ограничитель включён")), CEq)
+  }
+  if id == z_eq_iso {
+    return step1(note(m with { iso: not m.iso }, if_text(m.iso, "Полосы 70 Гц … 16 кГц", "Полосы ISO 31 Гц … 16 кГц")), CEq)
+  }
+  if id == z_eq_pre {
+    let p = (m.preset + 1) % 7
+    return step1(note(m with { preset: p, sliders: preset_sliders(p) }, "Пресет: " + preset_name(p)), CEq)
+  }
+  if id == z_eq_flat {
+    return step1(note(m with { preset: 0, sliders: flat_sliders() }, "Эквалайзер: ровно"), CEq)
+  }
+  if id == z_rows {
+    let r = row_at(m, y)
+    if r >= 0 and r < len(m.list) {
+      return step(m with { sel: r })
+    }
+    return step(m)
+  }
+  if id == z_del {
+    return step(remove_sel(m))
+  }
+  if id == z_clear {
+    return step1(m with { list: [], cur: -1, sel: 0, top: 0, state: st_stop, pos: 0 }, CStop)
+  }
+  return step(m)
+}
+
+fn if_text(c: Bool, a: Text, b: Text) -> Text
+  ex if_text(true, "a", "b") == "a"
+  ex if_text(false, "a", "b") == "b"
+{
+  if c {
+    return a
+  }
+  return b
+}
+
+fn drag_to(m: Model, id: Int, x: Int, y: Int) -> Step
+  ex drag_to(new_model() with { dur: 263000 }, z_seek, 106, 0).m.drag_ms == 100000
+  ex drag_to(new_model(), z_vol, 94, 0).m.vol == 0
+  ex drag_to(new_model(), z_bal, 186 + 44, 0).m.bal == 100
+  ex drag_to(demo(30), z_scroll, 0, 232 + 14 + 55).m.top == 10
+  ex drag_to(new_model(), z_eqs + 10, 0, 116 + 38 + 2 + 47).m.sliders[10] == 47
+  ex drag_to(new_model(), 99, 0, 0).cmds == []
+{
+  if id == z_seek {
+    return step(m with { drag_ms: seek_ms(m, x) })
+  }
+  if id == z_vol {
+    return step(set_volume(m, (x - 94) * 100 / 86))
+  }
+  if id == z_bal {
+    return step(set_balance(m, (x - 186) * 200 / 44 - 100))
+  }
+  if id == z_scroll {
+    return step(scroll_to_y(m, y))
+  }
+  if id >= z_eqs and id <= z_eqs + 10 {
+    return set_slider(m, id - z_eqs, slider_value(m, y))
+  }
+  return step(m)
+}
+
+fn key(m: Model, name: Text, rnd: Int) -> Step
+  ex key(demo(3), "X", 0).cmds == [CPlay(at: 0)]
+  ex key(demo(3) with { sel: 2 }, "ENTER", 0).cmds == [CPlay(at: 2)]
+  ex key(demo(0), "ENTER", 0).cmds == []
+  ex key(demo(3) with { state: st_play }, "SPACE", 0).cmds == [CPause(on: true)]
+  ex key(demo(3) with { state: st_play }, "C", 0).cmds == [CPause(on: true)]
+  ex key(demo(3) with { state: st_play }, "V", 0).m.state == st_stop
+  ex key(demo(3) with { cur: 1 }, "Z", 0).cmds == [CPlay(at: 0)]
+  ex key(demo(3) with { cur: 1 }, "B", 0).cmds == [CPlay(at: 2)]
+  ex key(demo(3) with { state: st_play, pos: 10000, dur: 60000 }, "RIGHT", 0).cmds == [CSeek(ms: 15000)]
+  ex key(demo(3) with { state: st_play, pos: 10000, dur: 60000 }, "LEFT", 0).cmds == [CSeek(ms: 5000)]
+  ex key(demo(3) with { state: st_play, pos: 10000, dur: 600000 }, "shift+RIGHT", 0).cmds == [CSeek(ms: 70000)]
+  ex key(demo(3) with { state: st_play, pos: 100000, dur: 600000 }, "shift+LEFT", 0).cmds == [CSeek(ms: 40000)]
+  ex key(demo(3), "+", 0).m.vol == 85
+  ex key(demo(3), "-", 0).m.vol == 75
+  ex key(demo(3), "DOWN", 0).m.sel == 1
+  ex key(demo(3) with { sel: 2 }, "UP", 0).m.sel == 1
+  ex key(demo(30), "PGDN", 0).m.sel == 10
+  ex key(demo(30) with { sel: 15 }, "PGUP", 0).m.sel == 5
+  ex key(demo(30), "END", 0).m.sel == 29
+  ex key(demo(30) with { sel: 9 }, "HOME", 0).m.sel == 0
+  ex len(key(demo(3), "DEL", 0).m.list) == 2
+  ex key(demo(3), "L", 0).cmds == [CPickFiles]
+  ex key(demo(3), "ctrl+O", 0).cmds == [CPickFiles]
+  ex key(demo(3), "shift+L", 0).cmds == [CPickFolder]
+  ex key(demo(3), "ctrl+S", 0).cmds == [CSavePlaylist]
+  ex key(demo(3), "S", 0).m.shuffle
+  ex not key(demo(3), "R", 0).m.repeat
+  ex key(demo(3), "E", 0).cmds == [CSize(h: 262)]
+  ex key(demo(3), "P", 0).cmds == [CSize(h: 232)]
+  ex key(demo(3), "F1", 0).m.note == "X играть · C пауза · V стоп · Z/B пред./след. · ←→ 5 с · +/− громкость · L открыть"
+  ex key(demo(3), "Q", 0).cmds == []
+{
+  if name == "X" {
+    return press_play(m)
+  }
+  if name == "ENTER" {
+    if len(m.list) == 0 {
+      return step(m)
+    }
+    return step1(m, CPlay(at: clamp(m.sel, 0, len(m.list) - 1)))
+  }
+  if name == "C" or name == "SPACE" {
+    return press_pause(m)
+  }
+  if name == "V" {
+    return press(m, z_stop, 0, 0, rnd)
+  }
+  if name == "Z" {
+    return go(m, -1, rnd)
+  }
+  if name == "B" {
+    return go(m, 1, rnd)
+  }
+  if name == "RIGHT" {
+    return seek_by(m, 5000)
+  }
+  if name == "LEFT" {
+    return seek_by(m, -5000)
+  }
+  if name == "shift+RIGHT" {
+    return seek_by(m, 60000)
+  }
+  if name == "shift+LEFT" {
+    return seek_by(m, -60000)
+  }
+  if name == "+" or name == "shift++" {
+    return step(set_volume(m, m.vol + 5))
+  }
+  if name == "-" {
+    return step(set_volume(m, m.vol - 5))
+  }
+  if name == "DOWN" {
+    return step(select(m, m.sel + 1))
+  }
+  if name == "UP" {
+    return step(select(m, m.sel - 1))
+  }
+  if name == "PGDN" {
+    return step(select(m, m.sel + m.rows))
+  }
+  if name == "PGUP" {
+    return step(select(m, m.sel - m.rows))
+  }
+  if name == "HOME" {
+    return step(select(m, 0))
+  }
+  if name == "END" {
+    return step(select(m, len(m.list) - 1))
+  }
+  if name == "DEL" {
+    return step(remove_sel(m))
+  }
+  if name == "L" or name == "ctrl+O" {
+    return step1(m, CPickFiles)
+  }
+  if name == "shift+L" {
+    return step1(m, CPickFolder)
+  }
+  if name == "ctrl+S" {
+    return step1(m, CSavePlaylist)
+  }
+  if name == "S" {
+    return press(m, z_shuf, 0, 0, rnd)
+  }
+  if name == "R" {
+    return press(m, z_rep, 0, 0, rnd)
+  }
+  if name == "E" {
+    return press(m, z_eqb, 0, 0, rnd)
+  }
+  if name == "P" {
+    return press(m, z_plb, 0, 0, rnd)
+  }
+  if name == "F1" {
+    return step(note(m with { note_until: m.now + 6000 }, "X играть · C пауза · V стоп · Z/B пред./след. · ←→ 5 с · +/− громкость · L открыть") with { note_until: m.now + 6000 })
+  }
+  return step(m)
+}
+
+// ---------------------------------------------------------------- what main reports back
+
+// a track opened: where in the list, its format and length
+fn opened(m: Model, at: Int, rate: Int, chans: Int, ms: Int) -> Model
+  need at >= 0 and at < len(m.list)
+  ex opened(demo(3), 1, 44100, 2, 5000).cur == 1
+  ex opened(demo(3), 1, 44100, 2, 5000).state == st_play
+  ex opened(demo(3) with { list: [Entry(path: "a.mp3", title: "", secs: -1)] }, 0, 44100, 2, 5400).list[0].secs == 5
+  ex opened(demo(3), 2, 44100, 2, 5000).sel == 2
+{
+  var xs = m.list
+  if xs[at].secs < 0 and ms > 0 {
+    xs[at] = xs[at] with { secs: ms / 1000 }
+  }
+  return show_row(m with { list: xs, cur: at, sel: at, state: st_play, pos: 0, dur: ms, rate: rate, chans: chans, drag: if_int(m.drag == z_seek, 0, m.drag) }, at)
+}
+
+// a length found by the background scan; a negative ms = the file could not be opened (-2: do not try again)
+fn set_length(m: Model, at: Int, ms: Int) -> Model
+  ex set_length(demo(3), 1, 61000).list[1].secs == 61
+  ex set_length(demo(3), 9, 61000).list == demo(3).list
+  ex set_length(demo(3), 1, -1).list[1].secs == -2
+{
+  if at < 0 or at >= len(m.list) {
+    return m
+  }
+  var xs = m.list
+  var secs = ms / 1000
+  if ms < 0 {
+    secs = -2
+  }
+  xs[at] = xs[at] with { secs: secs }
+  return m with { list: xs }
+}
+
+// the first entry whose length is still unknown; -1 if none
+fn unknown_length(m: Model) -> Int
+  ex unknown_length(demo(3)) == -1
+  ex unknown_length(demo(3) with { list: demo(3).list + [Entry(path: "x", title: "", secs: -1)] }) == 3
+  ex unknown_length(demo(3) with { list: [Entry(path: "x", title: "", secs: -2)] }) == -1
+{
+  for i in 0..len(m.list) {
+    if m.list[i].secs == -1 {
+      return i
+    }
+  }
+  return -1
+}
+
+fn added(m: Model, xs: List[Entry]) -> Model
+  ex len(added(demo(2), [Entry(path: "x", title: "", secs: -1)]).list) == 3
+  ex added(demo(2), [Entry(path: "x", title: "", secs: -1)]).note == "Добавлено: 1"
+  ex added(demo(2), []).note == "Ничего подходящего"
+{
+  if len(xs) == 0 {
+    return note(m, "Ничего подходящего")
+  }
+  return note(m with { list: m.list + xs }, "Добавлено: " + show(len(xs)))
+}
+
+// does the picture still move by itself (sound playing, bars or peaks still falling)?
+fn moving(m: Model) -> Bool
+  ex moving(new_model() with { state: st_play })
+  ex not moving(new_model())
+  ex moving(new_model() with { bars: Bars(level: zeros(19), peak: with_bin(zeros(19), 4, 0.5), speed: zeros(19)) })
+  ex moving(new_model() with { bars: Bars(level: with_bin(zeros(19), 4, 0.5), peak: zeros(19), speed: zeros(19)) })
+{
+  if m.state == st_play {
+    return true
+  }
+  for v in m.bars.level {
+    if v > 0.0 {
+      return true
+    }
+  }
+  for v in m.bars.peak {
+    if v > 0.0 {
+      return true
+    }
+  }
+  return false
+}
+
+// one frame: the clock position, the new spectrum (19 bars) and scope (75 points)
+fn frame(m: Model, pos: Int, now: Int, bands: List[Float], scope: List[Float]) -> Model
+  need len(bands) == 19
+  ex frame(new_model() with { state: st_play }, 1234, 99, zeros(19), zeros(75)).pos == 1234
+  ex frame(new_model() with { state: st_play, drag: z_seek, pos: 5 }, 1234, 99, zeros(19), zeros(75)).pos == 5
+  ex frame(new_model(), 1234, 99, zeros(19), zeros(75)).frame == 1
+  ex frame(new_model(), 1234, 99, with_bin(zeros(19), 3, 8.0), zeros(75)).bars.level[3] == 8.0
+  ex frame(new_model() with { bars: bars_new(2) }, 1234, 99, with_bin(zeros(19), 3, 8.0), zeros(75)).bars.level[3] == 8.0
+{
+  var old = m.bars
+  if len(old.level) != 19 or len(old.peak) != 19 or len(old.speed) != 19 {
+    old = bars_new(19)
+  }
+  var p = m.pos
+  if m.state != st_stop and m.drag != z_seek {
+    p = pos
+  }
+  return m with { pos: p, now: now, frame: m.frame + 1, bars: bars_step(old, bands, 0.75, 1.1), scope: scope }
+}
+
+// ---------------------------------------------------------------- settings (key=value lines)
+
+fn settings_text(m: Model) -> Text
+  ex starts_with(settings_text(new_model()), "vol=80\nbal=0\neq=31,31,31,31,31,31,31,31,31,31,31\n")
+{
+  var sl: List[Text] = []
+  for v in m.sliders {
+    sl.push(show(v))
+  }
+  return "vol=" + show(m.vol) + "\nbal=" + show(m.bal) + "\neq=" + join(sl, ",") + "\neq_on=" + show(m.eq_on) +
+         "\nlimiter=" + show(m.limiter) + "\niso=" + show(m.iso) + "\npreset=" + show(m.preset) + "\nshuffle=" + show(m.shuffle) +
+         "\nrepeat=" + show(m.repeat) + "\nshow_eq=" + show(m.show_eq) + "\nshow_pl=" + show(m.show_pl) + "\nrows=" + show(m.rows) +
+         "\nvis=" + show(m.vis) + "\nremain=" + show(m.remain) + "\ncur=" + show(m.cur) + "\nsel=" + show(m.sel) + "\ntop=" + show(m.top) + "\n"
+}
+
+fn settings_apply(m: Model, text: Text) -> Model
+  ex settings_apply(new_model(), settings_text(new_model() with { vol: 33, bal: -20, shuffle: true, rows: 14, vis: 2, remain: true })) == new_model() with { vol: 33, bal: -20, shuffle: true, rows: 14, vis: 2, remain: true }
+  ex settings_apply(new_model(), "eq=0,1,2,3,4,5,6,7,8,9,10\neq_on=false\nlimiter=false\niso=true\npreset=3\nrepeat=false\nshow_eq=false\nshow_pl=false").sliders == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+  ex not settings_apply(new_model(), "eq_on=false\nlimiter=false").limiter
+  ex settings_apply(demo(5), "cur=3\nsel=4\ntop=1").sel == 4
+  ex settings_apply(demo(5), "cur=3\nsel=4\ntop=1").cur == 3
+  ex settings_apply(demo(5), "cur=3\nsel=4\ntop=1").top == 0
+  ex settings_apply(demo(15), "top=4").top == 4
+  ex settings_apply(new_model(), "eq=1,2\nvol=x\nrows=1\njunk") == new_model() with { rows: 3 }
+  ex settings_apply(new_model(), "vol=500\nbal=-500\nvis=9").vol == 100
+{
+  var r = m
+  for line in split(replace(text, "\r", ""), "\n") {
+    match find(line, "=") {
+      none => { }
+      some(eq) => { r = setting(r, slice(line, 0, eq), slice(line, eq + 1, len(line))) }
+    }
+  }
+  let n = len(r.list)
+  return r with { cur: clamp(r.cur, -1, n - 1), sel: clamp(r.sel, 0, max(n - 1, 0)), top: clamp(r.top, 0, max(n - r.rows, 0)) }
+}
+
+fn setting(m: Model, k: Text, v: Text) -> Model
+  ex setting(new_model(), "vol", "5").vol == 5
+  ex setting(new_model(), "bal", "-5").bal == -5
+  ex setting(new_model(), "eq_on", "false").eq_on == false
+  ex setting(new_model(), "limiter", "false").limiter == false
+  ex setting(new_model(), "iso", "true").iso
+  ex setting(new_model(), "preset", "2").preset == 2
+  ex setting(new_model(), "shuffle", "true").shuffle
+  ex setting(new_model(), "repeat", "false").repeat == false
+  ex setting(new_model(), "show_eq", "false").show_eq == false
+  ex setting(new_model(), "show_pl", "false").show_pl == false
+  ex setting(new_model(), "rows", "20").rows == 20
+  ex setting(new_model(), "vis", "1").vis == 1
+  ex setting(new_model(), "remain", "true").remain
+  ex setting(new_model(), "cur", "4").cur == 4
+  ex setting(new_model(), "sel", "4").sel == 4
+  ex setting(new_model(), "top", "4").top == 4
+  ex setting(new_model(), "eq", "1,2,3,4,5,6,7,8,9,10,99").sliders[10] == 63
+  ex setting(new_model(), "zzz", "1") == new_model()
+{
+  let n = or_else(parse_int(v), -999999)
+  let b = v == "true"
+  if k == "eq" {
+    let parts = split(v, ",")
+    if len(parts) != 11 {
+      return m
+    }
+    var sl: List[Int] = []
+    for p in parts {
+      sl.push(clamp(or_else(parse_int(p), 31), 0, 63))
+    }
+    return m with { sliders: sl }
+  }
+  if k == "eq_on" {
+    return m with { eq_on: b }
+  }
+  if k == "limiter" {
+    return m with { limiter: b }
+  }
+  if k == "iso" {
+    return m with { iso: b }
+  }
+  if k == "shuffle" {
+    return m with { shuffle: b }
+  }
+  if k == "repeat" {
+    return m with { repeat: b }
+  }
+  if k == "show_eq" {
+    return m with { show_eq: b }
+  }
+  if k == "show_pl" {
+    return m with { show_pl: b }
+  }
+  if k == "remain" {
+    return m with { remain: b }
+  }
+  if n == -999999 {
+    return m
+  }
+  if k == "vol" {
+    return m with { vol: clamp(n, 0, 100) }
+  }
+  if k == "bal" {
+    return m with { bal: clamp(n, -100, 100) }
+  }
+  if k == "preset" {
+    return m with { preset: clamp(n, 0, 6) }
+  }
+  if k == "rows" {
+    return m with { rows: clamp(n, 3, 60) }
+  }
+  if k == "vis" {
+    return m with { vis: clamp(n, 0, 2) }
+  }
+  if k == "cur" {
+    return m with { cur: n }
+  }
+  if k == "sel" {
+    return m with { sel: n }
+  }
+  if k == "top" {
+    return m with { top: n }
+  }
+  return m
+}
+
+// ---------------------------------------------------------------- drawing
+
+fn mix(a: Int, b: Int, t: Float) -> Int
+  ex mix(0x000000, 0xffffff, 0.5) == 0x808080
+  ex mix(0xff0000, 0x00ff00, 0.0) == 0xff0000
+  ex mix(0xff0000, 0x00ff00, 1.0) == 0x00ff00
+{
+  let u = min(max(t, 0.0), 1.0)
+  var out = 0
+  var shift = 65536
+  for _k in 0..3 {
+    let ca = a / shift % 256
+    let cb = b / shift % 256
+    out = out * 256 + trunc(float(ca) + (float(cb) - float(ca)) * u + 0.5)
+    shift = shift / 256
+  }
+  return out
+}
+
+// the bar colour at height level (0..16): green, then yellow, then red at the top
+fn bar_color(level: Float) -> Int
+  ex bar_color(0.0) == 0x22c55e
+  ex bar_color(8.0) == 0xeab308
+  ex bar_color(16.0) == 0xef4444
+{
+  if level <= 8.0 {
+    return mix(0x22c55e, 0xeab308, level / 8.0)
+  }
+  return mix(0xeab308, 0xef4444, (level - 8.0) / 8.0)
+}
+
+fn button(x: Int, y: Int, w: Int, h: Int, label: Text, lit: Bool) -> List[CanvasDraw]
+  ex len(button(0, 0, 10, 10, "a", false)) == 3
+  ex button(0, 0, 10, 10, "a", true)[2] == CanvasText(x: 0, y: 0, w: 10, h: 10, text: "a", color: c_green, size: 7, flags: canvas_center + canvas_bold)
+  ex button(0, 0, 10, 10, "a", false)[2] == CanvasText(x: 0, y: 0, w: 10, h: 10, text: "a", color: c_text, size: 7, flags: canvas_center)
+{
+  var color = c_text
+  var flags = canvas_center
+  if lit {
+    color = c_green
+    flags = canvas_center + canvas_bold
+  }
+  return [CanvasGrad(x: x, y: y, w: w, h: h, top: c_btn_top, bottom: c_btn_bot), CanvasBox(x: x, y: y, w: w, h: h, color: c_line),
+          CanvasText(x: x, y: y, w: w, h: h, text: label, color: color, size: 7, flags: flags)]
+}
+
+// a filled triangle pointing right (dir 1) or left (dir -1), h pixels tall, made of vertical lines
+fn triangle(x: Int, y: Int, h: Int, dir: Int, color: Int) -> List[CanvasDraw]
+  need h > 0 and (dir == 1 or dir == -1)
+  ex triangle(0, 0, 4, 1, 7) == [CanvasLine(x1: 0, y1: 0, x2: 0, y2: 4, color: 7), CanvasLine(x1: 1, y1: 0, x2: 1, y2: 4, color: 7), CanvasLine(x1: 2, y1: 1, x2: 2, y2: 3, color: 7)]
+  ex triangle(10, 0, 4, -1, 7)[0] == CanvasLine(x1: 12, y1: 0, x2: 12, y2: 4, color: 7)
+  ex len(triangle(0, 0, 8, 1, 7)) == 6
+  ex len(triangle(0, 0, 1, 1, 7)) == 1
+{
+  // 3/4 as wide as tall; each column is shorter by h/(2w) on both ends
+  var out: List[CanvasDraw] = []
+  let w = max(h * 3 / 4, 1)
+  for i in 0..w {
+    var cx = x + i
+    if dir < 0 {
+      cx = x + w - 1 - i
+    }
+    let cut = i * h / (2 * w)
+    out.push(CanvasLine(x1: cx, y1: y + cut, x2: cx, y2: y + h - cut, color: color))
+  }
+  return out
+}
+
+fn icon(id: Int, x: Int, y: Int) -> List[CanvasDraw]
+  ex len(icon(z_stop, 0, 0)) == 1
+  ex len(icon(z_pause, 0, 0)) == 2
+  ex len(icon(z_play, 0, 0)) == 6
+  ex len(icon(z_prev, 0, 0)) == 7
+  ex len(icon(z_next, 0, 0)) == 7
+  ex len(icon(z_open, 0, 0)) == 5
+  ex icon(99, 0, 0) == []
+{
+  let c = c_text
+  if id == z_play {
+    return triangle(x + 9, y + 5, 8, 1, c)
+  }
+  if id == z_pause {
+    return [CanvasRect(x: x + 8, y: y + 5, w: 2, h: 8, color: c), CanvasRect(x: x + 13, y: y + 5, w: 2, h: 8, color: c)]
+  }
+  if id == z_stop {
+    return [CanvasRect(x: x + 8, y: y + 5, w: 7, h: 8, color: c)]
+  }
+  if id == z_prev {
+    return [CanvasRect(x: x + 6, y: y + 5, w: 2, h: 8, color: c)] + triangle(x + 9, y + 5, 8, -1, c)
+  }
+  if id == z_next {
+    return triangle(x + 8, y + 5, 8, 1, c) + [CanvasRect(x: x + 15, y: y + 5, w: 2, h: 8, color: c)]
+  }
+  if id == z_open {
+    // eject: a small roof over a bar
+    var out: List[CanvasDraw] = []
+    for i in 0..4 {
+      out.push(CanvasLine(x1: x + 11 - i, y1: y + 5 + i, x2: x + 12 + i, y2: y + 5 + i, color: c))
+    }
+    out.push(CanvasRect(x: x + 8, y: y + 11, w: 7, h: 2, color: c))
+    return out
+  }
+  return []
+}
+
+// the clock: mm:ss (minutes may pass 99)
+fn lcd_time(ms: Int) -> Text
+  ex lcd_time(215000) == "03:35"
+  ex lcd_time(0) == "00:00"
+  ex lcd_time(6000000) == "100:00"
+  ex lcd_time(-5) == "00:00"
+{
+  let s = max(ms, 0) / 1000
+  var mm = show(s / 60)
+  if s / 60 < 10 {
+    mm = "0" + mm
+  }
+  var ss = show(s % 60)
+  if s % 60 < 10 {
+    ss = "0" + ss
+  }
+  return mm + ":" + ss
+}
+
+// split UTF-8 text into characters
+fn chars(t: Text) -> List[Text]
+  ex chars("aЖ😀") == ["a", "Ж", "😀"]
+  ex chars("") == []
+{
+  var out: List[Text] = []
+  var i = 0
+  while i < len(t) {
+    let b = byte(t, i)
+    var n = 1
+    if b >= 240 {
+      n = 4
+    } else if b >= 224 {
+      n = 3
+    } else if b >= 192 {
+      n = 2
+    }
+    let e = min(i + n, len(t))
+    out.push(slice(t, i, e))
+    i = e
+  }
+  return out
+}
+
+// the title as a scrolling line: whole if it fits (`fit` characters), else rotated by `k` characters
+fn marquee(t: Text, fit: Int, k: Int) -> Text
+  ex marquee("short", 10, 7) == "short"
+  ex marquee("abcdef", 3, 0) == "abcdef  •  "
+  ex marquee("abcdef", 3, 2) == "cdef  •  ab"
+  ex marquee("abcdef", 3, 13) == "cdef  •  ab"
+{
+  let cs = chars(t)
+  if len(cs) <= fit {
+    return t
+  }
+  let all = cs + chars("  •  ")
+  let at = k % len(all)
+  return join(slice(all, at, len(all)), "") + join(slice(all, 0, at), "")
+}
+
+fn khz(rate: Int) -> Text
+  ex khz(44100) == "44.1 кГц"
+  ex khz(48000) == "48 кГц"
+  ex khz(22050) == "22.1 кГц"
+{
+  let tenths = (rate + 50) / 100
+  if tenths % 10 == 0 {
+    return show(tenths / 10) + " кГц"
+  }
+  return show(tenths / 10) + "." + show(tenths % 10) + " кГц"
+}
+
+fn chan_text(n: Int) -> Text
+  ex chan_text(1) == "моно"
+  ex chan_text(2) == "стерео"
+  ex chan_text(6) == "6 кан."
+{
+  if n == 1 {
+    return "моно"
+  }
+  if n == 2 {
+    return "стерео"
+  }
+  return show(n) + " кан."
+}
+
+fn total_secs(xs: List[Entry]) -> Int
+  ex total_secs(demo(3).list) == 300
+  ex total_secs([Entry(path: "", title: "", secs: -1), Entry(path: "", title: "", secs: 5)]) == 5
+{
+  var s = 0
+  for e in xs {
+    s = s + max(e.secs, 0)
+  }
+  return s
+}
+
+fn has_text(ds: List[CanvasDraw], t: Text) -> Bool
+  ex has_text([CanvasText(x: 0, y: 0, w: 1, h: 1, text: "a", color: 0, size: 7, flags: 0)], "a")
+  ex not has_text([CanvasRect(x: 0, y: 0, w: 1, h: 1, color: 0)], "a")
+{
+  for d in ds {
+    match d {
+      CanvasText(text) => {
+        if text == t {
+          return true
+        }
+      }
+      CanvasRect, CanvasBox, CanvasLine, CanvasGrad => { }
+    }
+  }
+  return false
+}
+
+fn view(m: Model) -> List[CanvasDraw]
+  ex has_text(view(demo(3)), "СПИСОК · 3")
+  ex has_text(view(demo(3)), "ЭКВАЛАЙЗЕР")
+  ex view(demo(3) with { show_eq: false, show_pl: false }) == view_main(demo(3) with { show_eq: false, show_pl: false })
+  ex len(view(demo(3) with { show_eq: false })) == len(view_main(demo(3))) + len(view_pl(demo(3), 116))
+{
+  var out = view_main(m)
+  if m.show_eq {
+    out = out + view_eq(m, eq_y(m))
+  }
+  if m.show_pl {
+    out = out + view_pl(m, pl_y(m))
+  }
+  return out
+}
+
+fn title_line(m: Model) -> Text
+  ex title_line(demo(3) with { cur: 1 }) == "2. t1 (1:40)"
+  ex title_line(demo(3)) == "Довод-плеер"
+  ex title_line(demo(3) with { cur: 1, now: 5, note: "N", note_until: 9 }) == "N"
+{
+  if m.now < m.note_until {
+    return m.note
+  }
+  if m.cur < 0 or m.cur >= len(m.list) {
+    return "Довод-плеер"
+  }
+  let e = m.list[m.cur]
+  var t = show(m.cur + 1) + ". " + entry_title(e)
+  if e.secs >= 0 {
+    t = t + " (" + clock_text(e.secs) + ")"
+  }
+  return t
+}
+
+fn view_main(m: Model) -> List[CanvasDraw]
+  ex has_text(view_main(new_model()), "00:00")
+  ex has_text(view_main(new_model() with { state: st_play, pos: 61000 }), "01:01")
+  ex has_text(view_main(new_model() with { state: st_play, pos: 1000, drag: z_seek, drag_ms: 7000 }), "00:07")
+  ex has_text(view_main(new_model() with { state: st_play, pos: 61000, dur: 100000, remain: true }), "-00:39")
+  ex has_text(view_main(new_model() with { state: st_play, rate: 44100, chans: 2, dur: 5000 }), "44.1 кГц · стерео")
+  ex has_text(view_main(new_model()), "перетащите файлы в окно · L — открыть")
+  ex has_text(view_main(demo(3) with { cur: 1 }), "2 / 3 · всего 5:00")
+  ex len(view_main(new_model() with { state: st_play, dur: 5000 })) == len(view_main(new_model() with { state: st_play })) + 2
+  ex len(view_main(new_model() with { state: st_pause, pos: 61000, now: 500 })) + 1 == len(view_main(new_model() with { state: st_pause, pos: 61000 }))
+{
+  var out = [CanvasGrad(x: 0, y: 0, w: pw, h: main_h, top: c_top, bottom: c_bot), CanvasBox(x: 0, y: 0, w: pw, h: main_h, color: c_line),
+             CanvasText(x: 6, y: 2, w: 150, h: 10, text: "ДОВОД · плеер", color: c_mut, size: 7, flags: canvas_bold)]
+  out = out + toggle(186, 2, 44, 10, "случайно", m.shuffle) + toggle(233, 2, 36, 10, "повтор", m.repeat)
+  // the display
+  out = out + [CanvasRect(x: 6, y: 14, w: 263, h: 46, color: c_lcd), CanvasBox(x: 6, y: 14, w: 263, h: 46, color: c_lcd_line)]
+  if m.state == st_play {
+    out = out + triangle(11, 20, 8, 1, c_green)
+  } else if m.state == st_pause {
+    out = out + [CanvasRect(x: 10, y: 20, w: 2, h: 8, color: c_green), CanvasRect(x: 14, y: 20, w: 2, h: 8, color: c_green)]
+  } else {
+    out.push(CanvasRect(x: 10, y: 21, w: 6, h: 6, color: c_dim))
+  }
+  var shown = m.pos
+  if m.drag == z_seek {
+    shown = m.drag_ms
+  }
+  var clock = lcd_time(shown)
+  if m.remain and m.dur > 0 {
+    clock = "-" + lcd_time(m.dur - shown)
+  }
+  let blink_off = m.state == st_pause and m.now / 500 % 2 == 1
+  if not blink_off {
+    out.push(CanvasText(x: 20, y: 15, w: 72, h: 24, text: clock, color: if_int(m.state == st_stop, c_dim, c_green), size: 17, flags: canvas_mono + canvas_bold))
+  }
+  out = out + view_vis(m, 12, 41)
+  out.push(CanvasText(x: 94, y: 16, w: 172, h: 13, text: marquee(title_line(m), 32, m.now / 150), color: c_green, size: 9, flags: canvas_clip))
+  if m.state != st_stop and m.rate > 0 {
+    out.push(CanvasText(x: 94, y: 30, w: 172, h: 11, text: khz(m.rate) + " · " + chan_text(m.chans), color: c_dim, size: 7, flags: 0))
+  }
+  // volume, balance, the equalizer lamp
+  out = out + [CanvasRect(x: 94, y: 49, w: 86, h: 3, color: 0x1e2a22), CanvasRect(x: 94, y: 49, w: m.vol * 86 / 100, h: 3, color: c_dim),
+               CanvasGrad(x: 94 + m.vol * 80 / 100, y: 45, w: 6, h: 11, top: 0xe8ecf2, bottom: 0x8a93a3),
+               CanvasRect(x: 186, y: 49, w: 44, h: 3, color: 0x1e2a22), CanvasRect(x: 207, y: 47, w: 1, h: 7, color: c_dim),
+               CanvasGrad(x: 186 + (m.bal + 100) * 38 / 200, y: 45, w: 6, h: 11, top: 0xe8ecf2, bottom: 0x8a93a3),
+               CanvasText(x: 236, y: 45, w: 30, h: 11, text: "EQ", color: if_int(m.eq_on, c_green, c_dim), size: 7, flags: canvas_center + canvas_bold)]
+  // the seek bar
+  out = out + [CanvasRect(x: 6, y: 66, w: 263, h: 7, color: 0x101318), CanvasBox(x: 6, y: 66, w: 263, h: 7, color: c_line)]
+  if m.dur > 0 and m.state != st_stop {
+    let px = clamp(shown, 0, m.dur) * 253 / m.dur
+    out = out + [CanvasRect(x: 7, y: 67, w: px, h: 5, color: c_dim), CanvasGrad(x: 6 + px, y: 64, w: 10, h: 11, top: 0xe8ecf2, bottom: 0x8a93a3)]
+  }
+  // buttons
+  for z in [z_prev, z_play, z_pause, z_stop, z_next, z_open] {
+    let bx = if_int(z == z_open, 136, 6 + (z - 1) * 25)
+    out = out + [CanvasGrad(x: bx, y: 79, w: 23, h: 18, top: c_btn_top, bottom: c_btn_bot), CanvasBox(x: bx, y: 79, w: 23, h: 18, color: c_line)] + icon(z, bx, 79)
+  }
+  out = out + toggle(222, 81, 22, 14, "EQ", m.show_eq) + toggle(247, 81, 22, 14, "ПЛ", m.show_pl)
+  // the status line
+  if len(m.list) == 0 {
+    out.push(CanvasText(x: 6, y: 101, w: 263, h: 12, text: "перетащите файлы в окно · L — открыть", color: c_mut, size: 7, flags: 0))
+  } else {
+    let at = if_text(m.cur >= 0, show(m.cur + 1), "—")
+    out.push(CanvasText(x: 6, y: 101, w: 263, h: 12, text: at + " / " + show(len(m.list)) + " · всего " + clock_text(total_secs(m.list)), color: c_mut, size: 7, flags: 0))
+  }
+  return out
+}
+
+fn toggle(x: Int, y: Int, w: Int, h: Int, label: Text, on: Bool) -> List[CanvasDraw]
+  ex toggle(0, 0, 10, 10, "a", true)[2] == CanvasText(x: 0, y: 0, w: 10, h: 10, text: "a", color: c_green, size: 7, flags: canvas_center + canvas_bold)
+  ex len(toggle(0, 0, 10, 10, "a", false)) == 3
+{
+  return button(x, y, w, h, label, on)
+}
+
+fn view_vis(m: Model, x: Int, y: Int) -> List[CanvasDraw]
+  ex view_vis(new_model() with { vis: 2 }, 0, 0) == []
+  ex len(view_vis(new_model(), 0, 0)) == 0
+  ex len(view_vis(new_model() with { bars: Bars(level: with_bin(zeros(19), 0, 4.0), peak: with_bin(zeros(19), 0, 6.0), speed: zeros(19)) }, 0, 0)) == 2
+  ex len(view_vis(new_model() with { vis: 1 }, 0, 0)) == 74
+{
+  var out: List[CanvasDraw] = []
+  if m.vis == 0 {
+    for b in 0..len(m.bars.level) {
+      let lv = min(trunc(m.bars.level[b] + 0.5), 16)
+      if lv > 0 {
+        out.push(CanvasGrad(x: x + b * 4, y: y + 16 - lv, w: 3, h: lv, top: bar_color(float(lv)), bottom: bar_color(0.0)))
+      }
+      let pk = min(trunc(m.bars.peak[b] + 0.5), 16)
+      if pk > 0 {
+        out.push(CanvasRect(x: x + b * 4, y: y + 16 - pk, w: 3, h: 1, color: 0xd0d6e0))
+      }
+    }
+  } else if m.vis == 1 {
+    let n = len(m.scope)
+    for i in 0..(n - 1) {
+      let a = y + 8 - trunc(m.scope[i] * 8.0)
+      let b = y + 8 - trunc(m.scope[i + 1] * 8.0)
+      out.push(CanvasLine(x1: x + i, y1: clamp(a, y, y + 16), x2: x + i + 1, y2: clamp(b, y, y + 16), color: c_green))
+    }
+  }
+  return out
+}
+
+fn view_eq(m: Model, ey: Int) -> List[CanvasDraw]
+  ex has_text(view_eq(new_model(), 0), "Ровно")
+  ex has_text(view_eq(new_model(), 0), "1к")
+  ex has_text(view_eq(new_model() with { iso: true }, 0), "31")
+  ex has_text(view_eq(new_model(), 0), "+12")
+  ex has_text(view_eq(new_model() with { sliders: [] }, 0), "пред")
+  ex len(view_eq(new_model() with { sliders: [0, 63, 31, 31, 31, 31, 31, 31, 31, 31, 31] }, 0)) == len(view_eq(new_model(), 0)) + 2
+{
+  var out = [CanvasGrad(x: 0, y: ey, w: pw, h: eq_h, top: c_top, bottom: c_bot), CanvasBox(x: 0, y: ey, w: pw, h: eq_h, color: c_line),
+             CanvasText(x: 6, y: ey + 2, w: 62, h: 11, text: "ЭКВАЛАЙЗЕР", color: c_mut, size: 7, flags: canvas_bold)]
+  out = out + toggle(70, ey + 2, 26, 11, "вкл", m.eq_on) + toggle(99, ey + 2, 36, 11, "лимит", m.limiter) +
+        toggle(138, ey + 2, 34, 11, "ISO", m.iso) + button(175, ey + 2, 60, 11, preset_name(m.preset), false) +
+        button(238, ey + 2, 31, 11, "сброс", false)
+  // the response curve
+  out = out + [CanvasRect(x: 6, y: ey + 15, w: 263, h: 19, color: c_lcd), CanvasBox(x: 6, y: ey + 15, w: 263, h: 19, color: c_lcd_line),
+               CanvasLine(x1: 7, y1: ey + 24, x2: 268, y2: ey + 24, color: 0x16301f)]
+  var sl = m.sliders
+  if len(sl) != 11 {
+    sl = flat_sliders()
+  }
+  let e = eq_make(44100, m.iso, sl, true, false)
+  var last = ey + 24
+  for i in 0..65 {
+    let f = 20.0 * math_pow(1000.0, float(i) / 64.0)
+    var db = 0.0
+    if f < 22000.0 {
+      db = eq_response_db(e, f)
+    }
+    let yy = clamp(ey + 24 - trunc(db * 8.0 / 12.0), ey + 16, ey + 32)
+    if i > 0 {
+      out.push(CanvasLine(x1: 7 + (i - 1) * 4, y1: last, x2: 7 + i * 4, y2: yy, color: if_int(m.eq_on, c_green, c_dim)))
+    }
+    last = yy
+  }
+  // the sliders
+  let top = ey + 38
+  out = out + [CanvasText(x: 24, y: top - 2, w: 24, h: 8, text: "+12", color: c_mut, size: 6, flags: canvas_right),
+               CanvasText(x: 24, y: top + 29, w: 24, h: 8, text: "0", color: c_mut, size: 6, flags: canvas_right),
+               CanvasText(x: 24, y: top + 61, w: 24, h: 8, text: "-12", color: c_mut, size: 6, flags: canvas_right)]
+  let fs = eq_freqs(m.iso)
+  for i in 0..11 {
+    let sx = slider_x(i)
+    let v = sl[i]
+    out = out + [CanvasRect(x: sx + 3, y: top, w: 3, h: 68, color: 0x0c0f13), CanvasRect(x: sx, y: top + 33, w: 9, h: 1, color: c_dim)]
+    if v < 31 {
+      out.push(CanvasRect(x: sx + 3, y: top + v + 2, w: 3, h: 31 - v, color: c_dim))
+    } else if v > 31 {
+      out.push(CanvasRect(x: sx + 3, y: top + 33, w: 3, h: v - 31, color: 0x6b3a2b))
+    }
+    out.push(CanvasGrad(x: sx, y: top + v, w: 9, h: 5, top: 0xe8ecf2, bottom: 0x8a93a3))
+    var label = "пред"
+    if i < 10 {
+      label = hz_label(fs[i], "", "к")
+    }
+    out.push(CanvasText(x: sx - 7, y: ey + 107, w: 23, h: 8, text: label, color: c_mut, size: 6, flags: canvas_center))
+  }
+  return out
+}
+
+fn view_pl(m: Model, py: Int) -> List[CanvasDraw]
+  ex has_text(view_pl(demo(2), 0), "1. t0")
+  ex has_text(view_pl(demo(2), 0), "1:40")
+  ex has_text(view_pl(demo(0), 0), "сюда можно бросить файлы, папки, плейлисты")
+  ex has_text(view_pl(demo(2), 0), "3:20")
+  ex has_text(view_pl(demo(30), 0), "10. t9")
+  ex len(view_pl(demo(30), 0)) == len(view_pl(demo(10), 0)) + 1
+{
+  let h = pl_h(m)
+  let rh = m.rows * row_h
+  var out = [CanvasGrad(x: 0, y: py, w: pw, h: h, top: c_top, bottom: c_bot), CanvasBox(x: 0, y: py, w: pw, h: h, color: c_line),
+             CanvasText(x: 6, y: py + 2, w: 150, h: 10, text: "СПИСОК · " + show(len(m.list)), color: c_mut, size: 7, flags: canvas_bold),
+             CanvasText(x: 150, y: py + 2, w: 119, h: 10, text: clock_text(total_secs(m.list)), color: c_mut, size: 7, flags: canvas_right),
+             CanvasRect(x: 6, y: py + 14, w: 253, h: rh, color: c_lcd), CanvasBox(x: 6, y: py + 14, w: 253, h: rh, color: c_lcd_line)]
+  if len(m.list) == 0 {
+    out.push(CanvasText(x: 6, y: py + 14, w: 253, h: rh, text: "сюда можно бросить файлы, папки, плейлисты", color: c_dim, size: 8, flags: canvas_center))
+  }
+  for r in 0..m.rows {
+    let i = m.top + r
+    if i < len(m.list) {
+      let y = py + 14 + r * row_h
+      if i == m.sel {
+        out.push(CanvasRect(x: 7, y: y, w: 251, h: row_h, color: c_sel))
+      }
+      let color = if_int(i == m.cur, 0xffffff, c_row)
+      let flags = if_int(i == m.cur, canvas_bold, 0)
+      out.push(CanvasText(x: 9, y: y, w: 210, h: row_h, text: show(i + 1) + ". " + entry_title(m.list[i]), color: color, size: 8, flags: flags))
+      out.push(CanvasText(x: 220, y: y, w: 36, h: row_h, text: clock_text(m.list[i].secs), color: color, size: 8, flags: canvas_right))
+    }
+  }
+  // the scroll bar
+  out.push(CanvasRect(x: 261, y: py + 14, w: 7, h: rh, color: 0x101318))
+  if len(m.list) > m.rows {
+    let th = max(rh * m.rows / len(m.list), 8)
+    let ty = (rh - th) * m.top / (len(m.list) - m.rows)
+    out.push(CanvasGrad(x: 261, y: py + 14 + ty, w: 7, h: th, top: c_btn_top, bottom: c_line))
+  }
+  let by = py + 14 + rh + 5
+  return out + button(6, by, 46, 13, "+ файлы", false) + button(55, by, 46, 13, "+ папка", false) + button(104, by, 40, 13, "убрать", false) +
+         button(147, by, 48, 13, "очистить", false) + button(198, by, 52, 13, "сохранить", false)
+}

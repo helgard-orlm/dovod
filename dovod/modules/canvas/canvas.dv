@@ -20,7 +20,8 @@
 // `canvas_zoom` percent large (default: 200% at 96 dpi, more on a high-dpi screen), so a 275x116 layout
 // is readable on a modern screen. Events come back in the same logical pixels.
 // Colours are 0xRRGGBB. Text: `size` is the letter height in logical pixels, `flags` add up:
-// canvas_bold, canvas_center, canvas_right, canvas_mono; text that does not fit its box ends in "…".
+// canvas_bold, canvas_center, canvas_right, canvas_mono, canvas_clip; text that does not fit its box ends
+// in "…" (canvas_clip: is cut at the box edge).
 // Key names: SPACE LEFT RIGHT UP DOWN PGUP PGDN HOME END ESC ENTER DEL BACKSPACE TAB F1..F12, letters A–Z,
 // digits 0–9, and + - , . / [ ]; with "ctrl+" / "shift+" / "alt+" in front.
 // The native side keeps only the last picture (to repaint the window) and a queue of events.
@@ -35,6 +36,7 @@ const canvas_bold: Int = 1
 const canvas_center: Int = 2
 const canvas_right: Int = 4
 const canvas_mono: Int = 8
+const canvas_clip: Int = 16        // cut text that does not fit instead of ending it in "…" (for scrolling text)
 
 enum CanvasDraw {
   CanvasRect(x: Int, y: Int, w: Int, h: Int, color: Int)              // filled
@@ -78,7 +80,9 @@ fn canvas_show(picture: List[CanvasDraw]) uses canvas {
   var texts: List[Text] = []
   var ops: List[Int] = []
   for d in picture {
-    ops = ops + canvas_op(d, len(texts))
+    for v in canvas_op(d, len(texts)) {
+      ops.push(v)
+    }
     match d {
       CanvasText(text) => { texts.push(text) }
       CanvasRect, CanvasBox, CanvasLine, CanvasGrad => { }

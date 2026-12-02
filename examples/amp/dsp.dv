@@ -274,6 +274,7 @@ fn channel_side(c: Int, ch: Int) -> Int
   ex channel_side(3, 5) == 0
   ex channel_side(3, 6) == 2
   ex channel_side(4, 7) == 2
+  ex channel_side(5, 7) == 0
   ex channel_side(5, 8) == 1
   ex channel_side(0, 1) == 2
 {

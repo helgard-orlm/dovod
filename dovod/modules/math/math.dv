@@ -147,6 +147,8 @@ fn math_pow(a: Float, b: Float) -> Float
   ex near(math_pow(10.0, 0.5), 3.1622776601683795, 1e-13)
   ex near(math_pow(0.001, 1.0 / (0.7 * 44100.0)), 0.9997762558320317, 1e-15)
   ex math_pow(0.0, 2.0) == 0.0
+  ex math_pow(10.0, 400.0) == 1e300
+  ex math_pow(10.0, -400.0) == 0.0
 {
   if a == 0.0 {
     return 0.0
