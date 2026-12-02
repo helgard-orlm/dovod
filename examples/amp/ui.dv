@@ -1412,14 +1412,14 @@ fn view(m: Model) -> List[CanvasDraw]
 
 fn title_line(m: Model) -> Text
   ex title_line(demo(3) with { cur: 1 }) == "2. t1 (1:40)"
-  ex title_line(demo(3)) == "Довод-плеер"
+  ex title_line(demo(3)) == "Звонарь"
   ex title_line(demo(3) with { cur: 1, now: 5, note: "N", note_until: 9 }) == "N"
 {
   if m.now < m.note_until {
     return m.note
   }
   if m.cur < 0 or m.cur >= len(m.list) {
-    return "Довод-плеер"
+    return "Звонарь"
   }
   let e = m.list[m.cur]
   var t = show(m.cur + 1) + ". " + entry_title(e)
@@ -1441,7 +1441,7 @@ fn view_main(m: Model) -> List[CanvasDraw]
   ex len(view_main(new_model() with { state: st_pause, pos: 61000, now: 500 })) + 1 == len(view_main(new_model() with { state: st_pause, pos: 61000 }))
 {
   var out = [CanvasGrad(x: 0, y: 0, w: pw, h: main_h, top: c_top, bottom: c_bot), CanvasBox(x: 0, y: 0, w: pw, h: main_h, color: c_line),
-             CanvasText(x: 6, y: 2, w: 150, h: 10, text: "ДОВОД · плеер", color: c_mut, size: 7, flags: canvas_bold)]
+             CanvasText(x: 6, y: 2, w: 150, h: 10, text: "ЗВОНАРЬ", color: c_mut, size: 7, flags: canvas_bold)]
   out = out + toggle(186, 2, 44, 10, "случайно", m.shuffle) + toggle(233, 2, 36, 10, "повтор", m.repeat)
   // the display
   out = out + [CanvasRect(x: 6, y: 14, w: 263, h: 46, color: c_lcd), CanvasBox(x: 6, y: 14, w: 263, h: 46, color: c_lcd_line)]

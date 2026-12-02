@@ -1,6 +1,6 @@
 // Sound processing for the player, pure Dovod: equalizer, volume/balance, channel layout, spectrum, scope.
 // The equalizer copies the STRUCTURE of Winamp 5.9's default one (the 4Front EQ10, read with /rex from
-// winamp.exe, see ~/research/winamp_rex/NOTES.md), not its code:
+// winamp.exe), not its code:
 //   10 bands one after another; each band adds a band-pass of its input: out = x + g * bp(x),
 //   g = 10^(dB/20) - 1; a boost uses a narrow band-pass (Q 2.82), a cut a wide one (Q 0.705);
 //   band-pass = RBJ "constant 0 dB peak" biquad; bands at or above 0.499 of the sample rate are off;

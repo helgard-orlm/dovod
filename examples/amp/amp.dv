@@ -1,4 +1,4 @@
-// Довод-плеер — a small music player for Windows, in the spirit of the classic small players.
+// Zvonar (Звонарь, "the bell-ringer") — a small music player for Windows, in the spirit of the classic small players.
 // Build:  dovod build examples/amp/amp.dv --target win64 -o amp.exe     (or --target win32)
 // Use:    amp.exe [FILES / FOLDERS / PLAYLISTS...], or drag them into the window, or press L.
 //
@@ -6,11 +6,11 @@
 // (WASAPI) through the `audio` module; everything in between is Dovod: the 10-band equalizer with
 // its limiter, volume and balance, the spectrum (FFT 512, 75 bands, 12 per octave) and the scope,
 // the playlist (m3u / m3u8 / pls) and the tags (ID3v1, ID3v2, FLAC). The window is drawn by
-// `canvas`. The arrangement and the numbers were taken from Winamp 5.9 with /rex (see
-// ~/research/winamp_rex/NOTES.md) — its structure, not its code, its name or its look.
+// `canvas`. The arrangement and the numbers were taken from Winamp 5.9 by reading its binaries
+// (its structure, not its code, its name or its look).
 //
 // The decisions are pure and live in ui.dv (with examples); this file only moves sound and files.
-// Settings and the playlist are kept in %APPDATA%/DovodPlayer.
+// Settings and the playlist are kept in %APPDATA%/Zvonar.
 use audio
 use canvas
 use files
@@ -116,7 +116,7 @@ fn entries_for(paths: List[Text], table: List[Int]) -> List[Entry] uses fs_read 
 
 fn settings_dir() -> Text uses env, fs_write {
   let base = slashes(or_else(proc_env("APPDATA"), "."))
-  let d = base + "/DovodPlayer"
+  let d = base + "/Zvonar"
   if files_mkdir(d) {
     return d
   }
@@ -168,12 +168,12 @@ fn play_at(e0: Eng, m0: Model, first: Int, rnd: Int) -> Both uses audio, canvas 
         }
         if not ok {
           audio_close(h)
-          canvas_title("Довод-плеер")
+          canvas_title("Звонарь")
           return Both(e: e with { out_rate: 0 }, m: note(m with { state: st_stop, pos: 0 }, "Звук не открылся: " + audio_error()))
         }
         audio_out_pause(false)
         let m2 = opened(m, at, info.rate, info.channels, info.ms)
-        canvas_title(entry_title(m2.list[at]) + " — Довод-плеер")
+        canvas_title(entry_title(m2.list[at]) + " — Звонарь")
         return Both(e: Eng(h: h, rate: info.rate, chans: info.channels, out_rate: info.rate, ended: false,
                            eq: eq_make(info.rate, m.iso, m.sliders, m.eq_on, m.limiter), mem: eq_mem(2), hist: [], hist_end: 0), m: m2)
       }
@@ -229,7 +229,7 @@ fn run(e0: Eng, m0: Model, c: Cmd, table: List[Int], rnd: Int) -> Both uses audi
       return Both(e: e0, m: m0)
     }
     CStop => {
-      canvas_title("Довод-плеер")
+      canvas_title("Звонарь")
       return Both(e: stop_sound(e0), m: m0)
     }
     CSeek(ms) => {
@@ -292,7 +292,7 @@ fn main() uses io, env, clock, rand, fs_read, fs_write, audio, canvas {
   let table = cp1251_table()
   let dir = settings_dir()
   var m = load(new_model(), dir, table)
-  if not canvas_open("Довод-плеер", pw, win_h(m)) {
+  if not canvas_open("Звонарь", pw, win_h(m)) {
     print("не удалось открыть окно")
     return
   }
