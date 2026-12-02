@@ -1,0 +1,182 @@
+// Module `math`: sine, cosine, tangent, e^x, natural log, powers and decibels — pure Dovod with examples,
+// no native code. Precision: about 1e-12 relative for ordinary arguments. These are for computing
+// coefficients and tables (filters, windows, curves), not for millions of calls per second.
+//
+//   use math
+//   let w = 2.0 * math_pi * 1000.0 / 44100.0
+//   let c = math_cos(w)                 // radians
+//   let g = math_db(6.0)                // 6 dB as an amplitude factor: 1.995...
+//
+// Arguments outside a function's domain trap through `need` (math_ln of 0 or less, math_pow of a negative base).
+module math
+
+const math_pi: Float = 3.141592653589793
+const math_ln2: Float = 0.6931471805599453
+const math_ln10: Float = 2.302585092994046
+
+// the whole number nearest to x
+fn math_round(x: Float) -> Int
+  need x > -1e15 and x < 1e15
+  ex math_round(2.4) == 2
+  ex math_round(2.5) == 3
+  ex math_round(-2.5) == -3
+  ex math_round(-0.4) == 0
+{
+  if x >= 0.0 {
+    return trunc(x + 0.5)
+  }
+  return -trunc(0.5 - x)
+}
+
+// sin on [-pi/2, pi/2] by its series
+fn math_sin_small(x: Float) -> Float
+  ex near(math_sin_small(0.5), 0.479425538604203, 1e-14)
+  ex math_sin_small(0.0) == 0.0
+{
+  let x2 = x * x
+  var term = x
+  var sum = x
+  for k in 1..12 {
+    term = -term * x2 / float((2 * k) * (2 * k + 1))
+    sum = sum + term
+  }
+  return sum
+}
+
+fn math_sin(x: Float) -> Float
+  need x > -1e9 and x < 1e9
+  ex near(math_sin(0.5), 0.479425538604203, 1e-13)
+  ex near(math_sin(math_pi / 2.0), 1.0, 1e-13)
+  ex near(math_sin(2.5), 0.5984721441039565, 1e-13)
+  ex near(math_sin(-2.5), -0.5984721441039565, 1e-13)
+  ex near(math_sin(100.0), -0.5063656411097588, 1e-11)
+  ex near(math_sin(math_pi), 0.0, 1e-13)
+{
+  let turns = math_round(x / (2.0 * math_pi))
+  var r = x - float(turns) * 2.0 * math_pi
+  if r > math_pi / 2.0 {
+    r = math_pi - r
+  } else if r < -math_pi / 2.0 {
+    r = -math_pi - r
+  }
+  return math_sin_small(r)
+}
+
+fn math_cos(x: Float) -> Float
+  need x > -1e9 and x < 1e9
+  ex near(math_cos(0.0), 1.0, 1e-13)
+  ex near(math_cos(1.0), 0.5403023058681398, 1e-13)
+  ex near(math_cos(math_pi), -1.0, 1e-13)
+  ex near(math_cos(-2.0), -0.4161468365471424, 1e-13)
+{
+  return math_sin(x + math_pi / 2.0)
+}
+
+fn math_tan(x: Float) -> Float
+  need x > -1e9 and x < 1e9
+  ex near(math_tan(0.5), 0.5463024898437905, 1e-12)
+  ex near(math_tan(-1.0), -1.5574077246549023, 1e-12)
+{
+  return math_sin(x) / math_cos(x)
+}
+
+// e^x
+fn math_exp(x: Float) -> Float
+  need x > -700.0 and x < 700.0
+  ex near(math_exp(0.0), 1.0, 1e-15)
+  ex near(math_exp(1.0), 2.718281828459045, 1e-13)
+  ex near(math_exp(-3.5), 0.0301973834223185, 1e-15)
+  ex near(math_exp(20.0) / 485165195.4097903, 1.0, 1e-13)
+{
+  let k = math_round(x / math_ln2)
+  let r = x - float(k) * math_ln2
+  var term = 1.0
+  var sum = 1.0
+  for i in 1..22 {
+    term = term * r / float(i)
+    sum = sum + term
+  }
+  var scale = 1.0
+  if k > 0 {
+    for _i in 0..k {
+      scale = scale * 2.0
+    }
+  } else {
+    for _j in 0..(0 - k) {
+      scale = scale / 2.0
+    }
+  }
+  return sum * scale
+}
+
+// natural logarithm
+fn math_ln(x: Float) -> Float
+  need x > 0.0 and x < 1e300
+  ex near(math_ln(1.0), 0.0, 1e-15)
+  ex near(math_ln(2.718281828459045), 1.0, 1e-13)
+  ex near(math_ln(10.0), 2.302585092994046, 1e-13)
+  ex near(math_ln(0.001), -6.907755278982137, 1e-12)
+  ex near(math_ln(123456.0), 11.723640096265, 1e-11)
+{
+  // x = m * 2^k with m in [0.75, 1.5): then ln x = k ln 2 + ln m, and ln m = 2 atanh((m-1)/(m+1))
+  var m = x
+  var k = 0
+  while m >= 1.5 {
+    m = m / 2.0
+    k = k + 1
+  }
+  while m < 0.75 {
+    m = m * 2.0
+    k = k - 1
+  }
+  let z = (m - 1.0) / (m + 1.0)
+  let z2 = z * z
+  var term = z
+  var sum = z
+  for i in 1..30 {
+    term = term * z2
+    sum = sum + term / float(2 * i + 1)
+  }
+  return float(k) * math_ln2 + 2.0 * sum
+}
+
+// a^b for a > 0 (a == 0 gives 0)
+fn math_pow(a: Float, b: Float) -> Float
+  need a >= 0.0 and a < 1e300
+  ex near(math_pow(2.0, 10.0), 1024.0, 1e-9)
+  ex near(math_pow(10.0, 0.5), 3.1622776601683795, 1e-13)
+  ex near(math_pow(0.001, 1.0 / (0.7 * 44100.0)), 0.9997762558320317, 1e-15)
+  ex math_pow(0.0, 2.0) == 0.0
+{
+  if a == 0.0 {
+    return 0.0
+  }
+  let y = b * math_ln(a)
+  if y >= 700.0 {
+    return 1e300
+  }
+  if y <= -700.0 {
+    return 0.0
+  }
+  return math_exp(y)
+}
+
+// decibels to an amplitude factor: 10^(db/20)
+fn math_db(db: Float) -> Float
+  need db > -600.0 and db < 600.0
+  ex near(math_db(0.0), 1.0, 1e-15)
+  ex near(math_db(20.0), 10.0, 1e-12)
+  ex near(math_db(-6.0), 0.5011872336272722, 1e-14)
+  ex near(math_db(12.0), 3.9810717055349722, 1e-12)
+{
+  return math_exp(db / 20.0 * math_ln10)
+}
+
+// an amplitude factor to decibels: 20 log10(a)
+fn math_to_db(a: Float) -> Float
+  need a > 0.0 and a < 1e300
+  ex near(math_to_db(10.0), 20.0, 1e-12)
+  ex near(math_to_db(0.5), -6.020599913279624, 1e-12)
+{
+  return 20.0 * math_ln(a) / math_ln10
+}

@@ -1,0 +1,736 @@
+// Playlists (m3u / m3u8 / pls) and tags (ID3v2.2/2.3/2.4, ID3v1) for the player, pure Dovod.
+// The m3u rules follow Winamp 5.9's playlist.w5s (read with /rex, ~/research/winamp_rex/NOTES.md):
+//   UTF-8 when the name ends in .m3u8, the file starts with a BOM, or a line says #UTF8; otherwise the
+//   system's 8-bit code page — here Windows-1251, so Cyrillic names written by old programs come out right;
+//   #EXTINF counts only after #EXTM3U was seen; "#EXTINF:<seconds>[ key="value" ...],<title>";
+//   any other line not starting with # is a path, relative ones are relative to the playlist's folder.
+// Writing: "#EXTM3U", then "#EXTINF:<seconds>,<title>" and the path per entry (-1 = length unknown).
+
+record Entry { path: Text, title: Text, secs: Int }
+record Tags { title: Text, artist: Text, album: Text }
+
+// ---------- text encodings
+
+fn utf8_of(cp: Int) -> Text
+  need cp >= 0 and cp <= 1114111
+  ex utf8_of(65) == "A"
+  ex utf8_of(1046) == "Ж"
+  ex utf8_of(8364) == "€"
+  ex utf8_of(128512) == "😀"
+  ex utf8_of(233) == "é"
+{
+  if cp < 128 {
+    return from_byte(cp)
+  }
+  if cp < 2048 {
+    return from_byte(192 + cp / 64) + from_byte(128 + cp % 64)
+  }
+  if cp < 65536 {
+    return from_byte(224 + cp / 4096) + from_byte(128 + cp / 64 % 64) + from_byte(128 + cp % 64)
+  }
+  return from_byte(240 + cp / 262144) + from_byte(128 + cp / 4096 % 64) + from_byte(128 + cp / 64 % 64) + from_byte(128 + cp % 64)
+}
+
+const cp1251_hi: Text = "1026 1027 8218 1107 8222 8230 8224 8225 8364 8240 1033 8249 1034 1036 1035 1039 1106 8216 8217 8220 8221 8226 8211 8212 65533 8482 1113 8250 1114 1116 1115 1119 160 1038 1118 1032 164 1168 166 167 1025 169 1028 171 172 173 174 1031 176 177 1030 1110 1169 181 182 183 1105 8470 1108 187 1112 1029 1109 1111"
+
+fn cp1251_table() -> List[Int]
+  ex len(cp1251_table()) == 64
+  ex cp1251_table()[40] == 1025
+{
+  var out: List[Int] = []
+  for t in split(cp1251_hi, " ") {
+    out.push(or_else(parse_int(t), 65533))
+  }
+  return out
+}
+
+// Windows-1251 bytes to UTF-8
+fn from_cp1251(t: Text, table: List[Int]) -> Text
+  need len(table) == 64
+  ex from_cp1251("abc", cp1251_table()) == "abc"
+  ex from_cp1251(from_byte(192) + from_byte(255), cp1251_table()) == "Ая"
+  ex from_cp1251(from_byte(168) + from_byte(186) + from_byte(191), cp1251_table()) == "Ёєї"
+{
+  var parts: List[Text] = []
+  for i in 0..len(t) {
+    let b = byte(t, i)
+    if b < 128 {
+      parts.push(from_byte(b))
+    } else if b >= 192 {
+      parts.push(utf8_of(1040 + b - 192))
+    } else {
+      parts.push(utf8_of(table[b - 128]))
+    }
+  }
+  return join(parts, "")
+}
+
+// is t well-formed UTF-8?
+fn utf8_ok(t: Text) -> Bool
+  ex utf8_ok("Ёж abc")
+  ex not utf8_ok(from_byte(192) + "a")
+  ex not utf8_ok(from_byte(255))
+  ex not utf8_ok(from_byte(226) + from_byte(130))
+  ex utf8_ok("😀")
+  ex utf8_ok("")
+{
+  var i = 0
+  let n = len(t)
+  while i < n {
+    let b = byte(t, i)
+    var more = 0
+    if b < 128 {
+      more = 0
+    } else if b >= 194 and b < 224 {
+      more = 1
+    } else if b >= 224 and b < 240 {
+      more = 2
+    } else if b >= 240 and b < 245 {
+      more = 3
+    } else {
+      return false
+    }
+    if i + more >= n and more > 0 {
+      return false
+    }
+    for k in 1..(more + 1) {
+      let c = byte(t, i + k)
+      if c < 128 or c >= 192 {
+        return false
+      }
+    }
+    i = i + 1 + more
+  }
+  return true
+}
+
+// UTF-16 bytes (little or big endian, surrogate pairs joined) to UTF-8; a trailing odd byte is dropped
+fn from_utf16(t: Text, big: Bool) -> Text
+  ex from_utf16("A\0" + from_byte(22) + from_byte(4), false) == "AЖ"
+  ex from_utf16("\0A", true) == "A"
+  ex from_utf16(from_byte(61) + from_byte(216) + "\0" + from_byte(222), false) == "😀"
+  ex from_utf16("A\0" + "\0\0" + "B\0", false) == "A"
+  ex from_utf16("A", false) == ""
+  ex from_utf16(from_byte(216) + from_byte(61) + from_byte(222) + "\0", true) == "😀"
+  ex from_utf16(from_byte(61) + from_byte(216) + "A\0", false) == "�A"
+  ex from_utf16("\0" + from_byte(220), false) == "�"
+{
+  var parts: List[Text] = []
+  var i = 0
+  while i + 1 < len(t) {
+    var u = byte(t, i) + byte(t, i + 1) * 256
+    if big {
+      u = byte(t, i) * 256 + byte(t, i + 1)
+    }
+    i = i + 2
+    if u == 0 {
+      return join(parts, "")
+    }
+    if u >= 55296 and u < 56320 and i + 1 < len(t) {
+      var lo = byte(t, i) + byte(t, i + 1) * 256
+      if big {
+        lo = byte(t, i) * 256 + byte(t, i + 1)
+      }
+      if lo >= 56320 and lo < 57344 {
+        i = i + 2
+        parts.push(utf8_of(65536 + (u - 55296) * 1024 + (lo - 56320)))
+      } else {
+        parts.push(utf8_of(65533))
+      }
+    } else if u >= 55296 and u < 57344 {
+      parts.push(utf8_of(65533))
+    } else {
+      parts.push(utf8_of(u))
+    }
+  }
+  return join(parts, "")
+}
+
+// 8-bit text of unknown origin: UTF-8 if it is valid UTF-8, otherwise Windows-1251
+fn from_8bit(t: Text, table: List[Int]) -> Text
+  need len(table) == 64
+  ex from_8bit("Ёж", cp1251_table()) == "Ёж"
+  ex from_8bit(from_byte(207) + from_byte(240) + from_byte(232), cp1251_table()) == "При"
+{
+  if utf8_ok(t) {
+    return t
+  }
+  return from_cp1251(t, table)
+}
+
+// strip a UTF-8 byte order mark
+fn no_bom(t: Text) -> Text
+  ex no_bom(from_byte(239) + from_byte(187) + from_byte(191) + "#EXTM3U") == "#EXTM3U"
+  ex no_bom("#EXTM3U") == "#EXTM3U"
+{
+  if len(t) >= 3 and byte(t, 0) == 239 and byte(t, 1) == 187 and byte(t, 2) == 191 {
+    return slice(t, 3, len(t))
+  }
+  return t
+}
+
+// ---------- paths (both / and \ separate; results use /)
+
+fn slashes(p: Text) -> Text
+  ex slashes("C:\\Music\\a.mp3") == "C:/Music/a.mp3"
+{
+  return replace(p, "\\", "/")
+}
+
+fn path_abs(p: Text) -> Bool
+  ex path_abs("C:/a.mp3")
+  ex path_abs("/home/a.mp3")
+  ex path_abs("\\\\server\\share\\a.mp3")
+  ex not path_abs("music/a.mp3")
+  ex path_abs("http://radio/stream")
+{
+  let s = slashes(p)
+  if starts_with(s, "/") or contains(s, "://") {
+    return true
+  }
+  return len(s) >= 3 and byte(s, 1) == ':' and byte(s, 2) == '/'
+}
+
+fn path_dir(p: Text) -> Text
+  ex path_dir("C:/Music/list.m3u") == "C:/Music"
+  ex path_dir("list.m3u") == ""
+{
+  let s = slashes(p)
+  var at = -1
+  for i in 0..len(s) {
+    if byte(s, i) == '/' {
+      at = i
+    }
+  }
+  if at < 0 {
+    return ""
+  }
+  return slice(s, 0, at)
+}
+
+fn path_name(p: Text) -> Text
+  ex path_name("C:/Music/Song name.mp3") == "Song name.mp3"
+  ex path_name("a.mp3") == "a.mp3"
+{
+  let d = path_dir(p)
+  if d == "" {
+    return slashes(p)
+  }
+  return slice(slashes(p), len(d) + 1, len(slashes(p)))
+}
+
+fn path_stem(p: Text) -> Text
+  ex path_stem("C:/Music/01 - Song.mp3") == "01 - Song"
+  ex path_stem("noext") == "noext"
+{
+  let n = path_name(p)
+  var at = -1
+  for i in 0..len(n) {
+    if byte(n, i) == '.' {
+      at = i
+    }
+  }
+  if at <= 0 {
+    return n
+  }
+  return slice(n, 0, at)
+}
+
+fn path_ext(p: Text) -> Text
+  ex path_ext("C:/a/B.MP3") == "mp3"
+  ex path_ext("x.flac") == "flac"
+  ex path_ext("noext") == ""
+{
+  let n = path_name(p)
+  let s = path_stem(p)
+  if len(s) == len(n) {
+    return ""
+  }
+  return lower_ascii(slice(n, len(s) + 1, len(n)))
+}
+
+fn lower_ascii(t: Text) -> Text
+  ex lower_ascii("MP3 Ж") == "mp3 Ж"
+{
+  var parts: List[Text] = []
+  for i in 0..len(t) {
+    let b = byte(t, i)
+    if b >= 'A' and b <= 'Z' {
+      parts.push(from_byte(b + 32))
+    } else {
+      parts.push(from_byte(b))
+    }
+  }
+  return join(parts, "")
+}
+
+fn path_join(dir: Text, p: Text) -> Text
+  ex path_join("C:/Music", "a/b.mp3") == "C:/Music/a/b.mp3"
+  ex path_join("C:/Music", "D:/x.mp3") == "D:/x.mp3"
+  ex path_join("", "x.mp3") == "x.mp3"
+  ex path_join("C:/Music/", "x.mp3") == "C:/Music/x.mp3"
+{
+  if path_abs(p) or dir == "" {
+    return slashes(p)
+  }
+  if ends_with(dir, "/") {
+    return dir + slashes(p)
+  }
+  return slashes(dir) + "/" + slashes(p)
+}
+
+fn is_sound(p: Text) -> Bool
+  ex is_sound("a.MP3")
+  ex is_sound("b.flac")
+  ex not is_sound("c.txt")
+  ex not is_sound("list.m3u")
+{
+  let e = path_ext(p)
+  return contains(" mp3 mp2 m4a aac flac wav wma ogg opus ape alac aiff aif mp4 3gp ", " " + e + " ") and e != ""
+}
+
+fn is_playlist(p: Text) -> Bool
+  ex is_playlist("a.m3u")
+  ex is_playlist("a.M3U8")
+  ex is_playlist("a.pls")
+  ex not is_playlist("a.mp3")
+{
+  let e = path_ext(p)
+  return e == "m3u" or e == "m3u8" or e == "pls"
+}
+
+// ---------- m3u
+
+// the title part of "#EXTINF:..." after the length and the attributes; length -1 if it is not a number
+fn extinf(line: Text) -> Entry
+  need starts_with(line, "#EXTINF:")
+  ex extinf("#EXTINF:215,Artist - Song") == Entry(path: "", title: "Artist - Song", secs: 215)
+  ex extinf("#EXTINF:-1 tvg-id=\"x\" group-title=\"A, B\",Radio, live") == Entry(path: "", title: "Radio, live", secs: -1)
+  ex extinf("#EXTINF:12") == Entry(path: "", title: "", secs: 12)
+  ex extinf("#EXTINF:abc,T") == Entry(path: "", title: "T", secs: -1)
+{
+  let body = slice(line, 8, len(line))
+  // the first comma that is not inside "quotes"
+  var quoted = false
+  var comma = -1
+  var i = 0
+  while i < len(body) and comma < 0 {
+    let b = byte(body, i)
+    if b == '"' {
+      quoted = not quoted
+    } else if b == ',' and not quoted {
+      comma = i
+    }
+    i = i + 1
+  }
+  var head = body
+  var title = ""
+  if comma >= 0 {
+    head = slice(body, 0, comma)
+    title = trim(slice(body, comma + 1, len(body)))
+  }
+  var num = trim(head)
+  match find(num, " ") {
+    some(sp) => { num = slice(num, 0, sp) }
+    none => { }
+  }
+  return Entry(path: "", title: title, secs: or_else(parse_int(num), -1))
+}
+
+// parse a playlist file's bytes; `name` (its path) decides the encoding and the base folder
+fn m3u_parse(raw: Text, name: Text, table: List[Int]) -> List[Entry]
+  need len(table) == 64
+  ex m3u_parse("#EXTM3U\n#EXTINF:215,A - B\nmusic/a.mp3\n", "C:/L/x.m3u8", cp1251_table()) == [Entry(path: "C:/L/music/a.mp3", title: "A - B", secs: 215)]
+  ex m3u_parse("#EXTINF:215,A - B\na.mp3\n", "C:/L/x.m3u", cp1251_table()) == [Entry(path: "C:/L/a.mp3", title: "", secs: -1)]
+  ex m3u_parse("D:\\x\\b.mp3\r\n\r\n# note\n", "C:/L/x.m3u", cp1251_table()) == [Entry(path: "D:/x/b.mp3", title: "", secs: -1)]
+  ex m3u_parse("#EXTM3U\n#EXTINF:1,X\n# other comment\nc.mp3", "x.m3u", cp1251_table()) == [Entry(path: "c.mp3", title: "", secs: -1)]
+  ex m3u_parse(from_byte(207) + ".mp3", "x.m3u", cp1251_table()) == [Entry(path: "П.mp3", title: "", secs: -1)]
+{
+  var text = no_bom(raw)
+  if not (ends_with(lower_ascii(name), ".m3u8") or len(text) < len(raw) or contains(text, "#UTF8")) {
+    text = from_8bit(text, table)
+  }
+  let base = path_dir(name)
+  var out: List[Entry] = []
+  var ext = false
+  var pending = Entry(path: "", title: "", secs: -1)
+  for raw_line in split(replace(text, "\r", ""), "\n") {
+    let line = trim(raw_line)
+    if line == "" {
+      continue
+    }
+    if contains(line, "#EXTM3U") {
+      ext = true
+    } else if starts_with(line, "#") {
+      if ext and starts_with(line, "#EXTINF:") {
+        pending = extinf(line)
+      } else {
+        pending = Entry(path: "", title: "", secs: -1)
+      }
+    } else {
+      out.push(pending with { path: path_join(base, line) })
+      pending = Entry(path: "", title: "", secs: -1)
+    }
+  }
+  return out
+}
+
+fn m3u_write(xs: List[Entry]) -> Text
+  ex m3u_write([Entry(path: "C:/a.mp3", title: "A - B", secs: 215)]) == "#EXTM3U\n#EXTINF:215,A - B\nC:/a.mp3\n"
+  ex m3u_write([]) == "#EXTM3U\n"
+{
+  var parts: List[Text] = ["#EXTM3U\n"]
+  for e in xs {
+    parts.push("#EXTINF:" + show(e.secs) + "," + replace(e.title, "\n", " ") + "\n" + e.path + "\n")
+  }
+  return join(parts, "")
+}
+
+// ---------- pls
+
+fn pls_parse(raw: Text, name: Text, table: List[Int]) -> List[Entry]
+  need len(table) == 64
+  ex pls_parse("[playlist]\nFile1=a.mp3\nTitle1=A\nLength1=10\nFile2=C:/b.mp3\nNumberOfEntries=2\nVersion=2\n", "D:/l.pls", cp1251_table()) == [Entry(path: "D:/a.mp3", title: "A", secs: 10), Entry(path: "C:/b.mp3", title: "", secs: -1)]
+  ex pls_parse("junk", "l.pls", cp1251_table()) == []
+  ex pls_parse("Filex=a\nTitlex=b\nLengthx=c\nFile1=a.mp3\nLength1=abc", "l.pls", cp1251_table()) == [Entry(path: "a.mp3", title: "", secs: -1)]
+{
+  let text = from_8bit(no_bom(raw), table)
+  var files: Map[Int, Text] = {}
+  var titles: Map[Int, Text] = {}
+  var lens: Map[Int, Int] = {}
+  for raw_line in split(replace(text, "\r", ""), "\n") {
+    let line = trim(raw_line)
+    match find(line, "=") {
+      none => { }
+      some(eq) => {
+        let key = lower_ascii(slice(line, 0, eq))
+        let val = slice(line, eq + 1, len(line))
+        if starts_with(key, "file") {
+          match parse_int(slice(key, 4, len(key))) {
+            some(k) => { files[k] = val }
+            none => { }
+          }
+        } else if starts_with(key, "title") {
+          match parse_int(slice(key, 5, len(key))) {
+            some(k) => { titles[k] = val }
+            none => { }
+          }
+        } else if starts_with(key, "length") {
+          match parse_int(slice(key, 6, len(key))) {
+            some(k) => { lens[k] = or_else(parse_int(val), -1) }
+            none => { }
+          }
+        }
+      }
+    }
+  }
+  var out: List[Entry] = []
+  for k in keys(files) {
+    out.push(Entry(path: path_join(path_dir(name), files[k]), title: or_else(get(titles, k), ""), secs: or_else(get(lens, k), -1)))
+  }
+  return out
+}
+
+fn pls_write(xs: List[Entry]) -> Text
+  ex pls_write([Entry(path: "C:/a.mp3", title: "A", secs: 5)]) == "[playlist]\r\nFile1=C:/a.mp3\r\nTitle1=A\r\nLength1=5\r\nNumberOfEntries=1\r\nVersion=2\r\n"
+{
+  var parts: List[Text] = ["[playlist]\r\n"]
+  var i = 1
+  for e in xs {
+    parts.push("File" + show(i) + "=" + e.path + "\r\nTitle" + show(i) + "=" + e.title + "\r\nLength" + show(i) + "=" + show(e.secs) + "\r\n")
+    i = i + 1
+  }
+  parts.push("NumberOfEntries=" + show(len(xs)) + "\r\nVersion=2\r\n")
+  return join(parts, "")
+}
+
+// ---------- ID3 tags
+
+fn no_tags() -> Tags
+  ex no_tags().title == ""
+{
+  return Tags(title: "", artist: "", album: "")
+}
+
+// the 28-bit "synchsafe" number of ID3v2 (7 bits per byte)
+fn synchsafe(t: Text, at: Int) -> Int
+  need at >= 0 and at + 4 <= len(t)
+  ex synchsafe("\0\0\x02\x01", 0) == 257
+  ex synchsafe("\x01\0\0\0", 0) == 2097152
+{
+  return byte(t, at) * 2097152 + byte(t, at + 1) * 16384 + byte(t, at + 2) * 128 + byte(t, at + 3)
+}
+
+fn be32(t: Text, at: Int) -> Int
+  need at >= 0 and at + 4 <= len(t)
+  ex be32("\0\0\x01\x02", 0) == 258
+{
+  return byte(t, at) * 16777216 + byte(t, at + 1) * 65536 + byte(t, at + 2) * 256 + byte(t, at + 3)
+}
+
+// a text frame's body: encoding byte, then the text
+fn id3_text(body: Text, table: List[Int]) -> Text
+  need len(table) == 64
+  ex id3_text("\x03Ёж", cp1251_table()) == "Ёж"
+  ex id3_text("\0" + from_byte(207) + "a", cp1251_table()) == "Пa"
+  ex id3_text("\x01" + from_byte(255) + from_byte(254) + "A\0B\0", cp1251_table()) == "AB"
+  ex id3_text("\x01" + from_byte(254) + from_byte(255) + "\0A", cp1251_table()) == "A"
+  ex id3_text("\x02\0A\0B", cp1251_table()) == "AB"
+  ex id3_text("", cp1251_table()) == ""
+  ex id3_text("\x03abc\0", cp1251_table()) == "abc"
+{
+  if len(body) < 1 {
+    return ""
+  }
+  let enc = byte(body, 0)
+  let rest = slice(body, 1, len(body))
+  if enc == 1 {
+    if len(rest) >= 2 and byte(rest, 0) == 254 and byte(rest, 1) == 255 {
+      return trim(from_utf16(slice(rest, 2, len(rest)), true))
+    }
+    if len(rest) >= 2 and byte(rest, 0) == 255 and byte(rest, 1) == 254 {
+      return trim(from_utf16(slice(rest, 2, len(rest)), false))
+    }
+    return trim(from_utf16(rest, false))
+  }
+  if enc == 2 {
+    return trim(from_utf16(rest, true))
+  }
+  var s = rest
+  match find(s, "\0") {
+    some(z) => { s = slice(s, 0, z) }
+    none => { }
+  }
+  if enc == 3 {
+    return trim(s)
+  }
+  return trim(from_8bit(s, table))
+}
+
+// ID3v2 at the start of a file (give at least the first 10 bytes; the whole tag to read every frame)
+fn id3v2(head: Text, table: List[Int]) -> Tags
+  need len(table) == 64
+  ex id3v2("ID3\x03\0\0\0\0\0\x1fTIT2\0\0\0\x05\0\0\0Song" + "TPE1\0\0\0\x05\0\0\0Band", cp1251_table()) == Tags(title: "Song", artist: "Band", album: "")
+  ex id3v2("ID3\x04\0\0\0\0\0\x15TALB\0\0\0\x03\0\0\x03Ab\0\0\0\0", cp1251_table()) == Tags(title: "", artist: "", album: "Ab")
+  ex id3v2("ID3\x02\0\0\0\0\0\x0aTT2\0\0\x04\0Abc", cp1251_table()) == Tags(title: "Abc", artist: "", album: "")
+  ex id3v2("RIFF....", cp1251_table()) == no_tags()
+  ex id3v2("ID3\x03\0@\0\0\0\x1f\0\0\0\x06\0\0\0\0\0\0TIT2\0\0\0\x03\0\0\0Hi\0\0", cp1251_table()) == Tags(title: "Hi", artist: "", album: "")
+  ex id3v2("ID3\x04\0@\0\0\0\x1c\0\0\0\x06\0\0TIT2\0\0\0\x03\0\0\0Hi\0\0\0\0\0\0", cp1251_table()) == Tags(title: "Hi", artist: "", album: "")
+  ex id3v2("ID3\x03\0\0\0\0\0\x14\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", cp1251_table()) == no_tags()
+  ex id3v2("ID3\x03\0\0\0\0\0\x1fTIT2\0\0" + from_byte(255) + from_byte(255) + "\0\0\0So", cp1251_table()) == no_tags()
+{
+  if len(head) < 10 or slice(head, 0, 3) != "ID3" {
+    return no_tags()
+  }
+  let ver = byte(head, 3)
+  let size = synchsafe(head, 6)
+  let end = min(10 + size, len(head))
+  var tags = no_tags()
+  var at = 10
+  if byte(head, 5) % 128 >= 64 and ver >= 3 and at + 4 <= end {
+    // an extended header: skip it
+    var ext = be32(head, at)
+    if ver == 4 {
+      ext = synchsafe(head, at)
+    }
+    if ver == 3 {
+      ext = ext + 4
+    }
+    at = at + ext
+  }
+  let idlen = if_int(ver == 2, 3, 4)
+  let hlen = if_int(ver == 2, 6, 10)
+  while at + hlen <= end {
+    let id = slice(head, at, at + idlen)
+    if byte(id, 0) == 0 {
+      break
+    }
+    var fsize = 0
+    if ver == 2 {
+      fsize = byte(head, at + 3) * 65536 + byte(head, at + 4) * 256 + byte(head, at + 5)
+    } else if ver == 4 {
+      fsize = synchsafe(head, at + 4)
+    } else {
+      fsize = be32(head, at + 4)
+    }
+    let from = at + hlen
+    if fsize <= 0 or from + fsize > end {
+      break
+    }
+    let body = slice(head, from, from + fsize)
+    if id == "TIT2" or id == "TT2" {
+      tags = tags with { title: id3_text(body, table) }
+    } else if id == "TPE1" or id == "TP1" {
+      tags = tags with { artist: id3_text(body, table) }
+    } else if id == "TALB" or id == "TAL" {
+      tags = tags with { album: id3_text(body, table) }
+    }
+    at = from + fsize
+  }
+  return tags
+}
+
+fn if_int(c: Bool, a: Int, b: Int) -> Int
+  ex if_int(true, 1, 2) == 1
+  ex if_int(false, 1, 2) == 2
+{
+  if c {
+    return a
+  }
+  return b
+}
+
+// ID3v1: the last 128 bytes of a file
+fn id3v1(tail: Text, table: List[Int]) -> Tags
+  need len(table) == 64
+  ex id3v1("TAG" + "Song" + zbytes(26) + "Band" + zbytes(26) + "Disc" + zbytes(26) + "2001" + zbytes(31), cp1251_table()) == Tags(title: "Song", artist: "Band", album: "Disc")
+  ex id3v1("nothing", cp1251_table()) == no_tags()
+{
+  if len(tail) != 128 or slice(tail, 0, 3) != "TAG" {
+    return no_tags()
+  }
+  return Tags(title: id3_text("\0" + slice(tail, 3, 33), table), artist: id3_text("\0" + slice(tail, 33, 63), table),
+              album: id3_text("\0" + slice(tail, 63, 93), table))
+}
+
+fn zbytes(n: Int) -> Text
+  need n >= 0
+  ex zbytes(2) == "\0\0"
+{
+  var parts: List[Text] = []
+  for _i in 0..n {
+    parts.push("\0")
+  }
+  return join(parts, "")
+}
+
+// what the playlist shows: "Artist - Title", or the title, or the file name without its extension
+fn display_title(t: Tags, path: Text) -> Text
+  ex display_title(Tags(title: "Song", artist: "Band", album: ""), "a.mp3") == "Band - Song"
+  ex display_title(Tags(title: "Song", artist: "", album: ""), "a.mp3") == "Song"
+  ex display_title(no_tags(), "C:/m/01 - Track.flac") == "01 - Track"
+{
+  if t.title != "" and t.artist != "" {
+    return t.artist + " - " + t.title
+  }
+  if t.title != "" {
+    return t.title
+  }
+  return path_stem(path)
+}
+
+// both tag kinds together: ID3v2 wins field by field, ID3v1 fills the gaps
+fn tags_merge(a: Tags, b: Tags) -> Tags
+  ex tags_merge(Tags(title: "T", artist: "", album: ""), Tags(title: "x", artist: "A", album: "B")) == Tags(title: "T", artist: "A", album: "B")
+  ex tags_merge(no_tags(), Tags(title: "x", artist: "A", album: "B")) == Tags(title: "x", artist: "A", album: "B")
+{
+  var out = a
+  if out.title == "" {
+    out = out with { title: b.title }
+  }
+  if out.artist == "" {
+    out = out with { artist: b.artist }
+  }
+  if out.album == "" {
+    out = out with { album: b.album }
+  }
+  return out
+}
+
+// m:ss / h:mm:ss for a length in seconds; "" for unknown
+fn clock_text(secs: Int) -> Text
+  ex clock_text(215) == "3:35"
+  ex clock_text(5) == "0:05"
+  ex clock_text(3725) == "1:02:05"
+  ex clock_text(-1) == ""
+{
+  if secs < 0 {
+    return ""
+  }
+  let s = secs % 60
+  let m = secs / 60 % 60
+  let h = secs / 3600
+  var ss = show(s)
+  if s < 10 {
+    ss = "0" + ss
+  }
+  if h > 0 {
+    var mm = show(m)
+    if m < 10 {
+      mm = "0" + mm
+    }
+    return show(h) + ":" + mm + ":" + ss
+  }
+  return show(m) + ":" + ss
+}
+
+fn le32(t: Text, at: Int) -> Int
+  need at >= 0 and at + 4 <= len(t)
+  ex le32("\x02\x01\0\0", 0) == 258
+{
+  return byte(t, at) + byte(t, at + 1) * 256 + byte(t, at + 2) * 65536 + byte(t, at + 3) * 16777216
+}
+
+// FLAC: "fLaC", then metadata blocks (1 byte: last flag + type, 3 bytes length); type 4 holds
+// Vorbis comments: vendor (le32 length + text), count, then "KEY=value" entries, all UTF-8
+fn flac_tags(head: Text) -> Tags
+  ex flac_tags("fLaC" + from_byte(132) + "\0\0\x20" + "\x01\0\0\0v" + "\x02\0\0\0" + "\x07\0\0\0TITLE=T" + "\x08\0\0\0artist=A") == Tags(title: "T", artist: "A", album: "")
+  ex flac_tags("fLaC" + "\0\0\0\x02xx" + from_byte(132) + "\0\0\x13" + "\0\0\0\0" + "\x01\0\0\0" + "\x07\0\0\0ALBUM=B") == Tags(title: "", artist: "", album: "B")
+  ex flac_tags("fLaC" + from_byte(132) + "\0\0\x09" + "\0\0\0\0" + "\x01\0\0\0" + "\x09") == no_tags()
+  ex flac_tags("ID3...") == no_tags()
+  ex flac_tags("fLaC" + from_byte(132) + "\0\0\x40" + "short") == no_tags()
+  ex flac_tags("fLaC" + from_byte(132) + "\0\0\x08" + "\x09\0\0\0abcd") == no_tags()
+  ex flac_tags("fLaC" + from_byte(132) + "\0\0\x0c" + "\0\0\0\0" + "\x01\0\0\0" + "\x09\0\0\0") == no_tags()
+  ex flac_tags("fLaC" + from_byte(132) + "\0\0\x18" + "\0\0\0\0" + "\x02\0\0\0" + "\x03\0\0\0abc" + "\x05\0\0\0x=yyy") == no_tags()
+{
+  if len(head) < 8 or slice(head, 0, 4) != "fLaC" {
+    return no_tags()
+  }
+  var at = 4
+  var tags = no_tags()
+  var last = false
+  while not last and at + 4 <= len(head) {
+    let kind = byte(head, at) % 128
+    last = byte(head, at) >= 128
+    let size = byte(head, at + 1) * 65536 + byte(head, at + 2) * 256 + byte(head, at + 3)
+    let from = at + 4
+    if from + size > len(head) {
+      return tags
+    }
+    if kind == 4 and size >= 8 {
+      let block = slice(head, from, from + size)
+      var p = 4 + le32(block, 0)
+      if p + 4 > len(block) {
+        return tags
+      }
+      let count = le32(block, p)
+      p = p + 4
+      var k = 0
+      while k < count and p + 4 <= len(block) {
+        let n = le32(block, p)
+        if p + 4 + n > len(block) {
+          return tags
+        }
+        let item = slice(block, p + 4, p + 4 + n)
+        match find(item, "=") {
+          some(eq) => {
+            let key = lower_ascii(slice(item, 0, eq))
+            let val = trim(slice(item, eq + 1, len(item)))
+            if key == "title" {
+              tags = tags with { title: val }
+            } else if key == "artist" {
+              tags = tags with { artist: val }
+            } else if key == "album" {
+              tags = tags with { album: val }
+            }
+          }
+          none => { }
+        }
+        p = p + 4 + n
+        k = k + 1
+      }
+    }
+    at = from + size
+  }
+  return tags
+}

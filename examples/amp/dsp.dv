@@ -1,0 +1,589 @@
+// Sound processing for the player, pure Dovod: equalizer, volume/balance, channel layout, spectrum, scope.
+// The equalizer copies the STRUCTURE of Winamp 5.9's default one (the 4Front EQ10, read with /rex from
+// winamp.exe, see ~/research/winamp_rex/NOTES.md), not its code:
+//   10 bands one after another; each band adds a band-pass of its input: out = x + g * bp(x),
+//   g = 10^(dB/20) - 1; a boost uses a narrow band-pass (Q 2.82), a cut a wide one (Q 0.705);
+//   band-pass = RBJ "constant 0 dB peak" biquad; bands at or above 0.499 of the sample rate are off;
+//   optional limiter: envelope = max(|x|, envelope * decay), decay = 0.001^(1 / (0.7 s * rate)), ceiling 0.93.
+// Band centres are the ones the engine really uses: 70 180 320 600 1k 3k 6k 12k 14k 16k (the classic skin
+// prints 60/170/310), or the ISO set 31 62 125 250 500 1k 2k 4k 8k 16k.
+use math
+
+const eq_bands: Int = 10
+
+record Biquad { b: Float, c1: Float, c2: Float }     // y = b (x - x2) + c1 y1 + c2 y2
+record Eq {
+  rate: Int
+  on: Bool
+  limiter: Bool
+  pre: Float               // preamp as a factor
+  gains: List[Float]       // per band: 10^(dB/20) - 1
+  boost: List[Biquad]
+  cut: List[Biquad]
+  decay: Float             // limiter envelope decay per sample
+}
+record EqRun { mem: List[Float], out: List[Float] }   // filter state after the block, and the block
+
+fn eq_freqs(iso: Bool) -> List[Float]
+  ex eq_freqs(false)[0] == 70.0
+  ex eq_freqs(true)[0] == 31.0
+  ex len(eq_freqs(true)) == 10
+{
+  if iso {
+    return [31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0]
+  }
+  return [70.0, 180.0, 320.0, 600.0, 1000.0, 3000.0, 6000.0, 12000.0, 14000.0, 16000.0]
+}
+
+// a slider position 0..63 (0 = top) to dB, exactly as Winamp maps it: 0 -> +12, 31 -> 0, 63 -> -12
+fn eq_slider_db(v: Int) -> Float
+  ex eq_slider_db(31) == 0.0
+  ex eq_slider_db(0) == 12.0
+  ex eq_slider_db(63) == -12.0
+  ex eq_slider_db(47) == -6.0
+  ex eq_slider_db(-5) == 12.0
+  ex eq_slider_db(99) == -12.0
+{
+  var d = v - 31
+  if d < -31 {
+    d = -31
+  }
+  if d > 32 {
+    d = 32
+  }
+  if d > 0 {
+    return float(d) * -12.0 / 32.0
+  }
+  if d < 0 {
+    return float(d) / 31.0 * -12.0
+  }
+  return 0.0
+}
+
+// the band-pass for centre f at sample rate fs with quality q; zero (off) at or above 0.499 fs
+fn eq_bandpass(fs: Int, f: Float, q: Float) -> Biquad
+  need fs > 0 and q > 0.0
+  ex eq_bandpass(44100, 30000.0, 1.0) == Biquad(b: 0.0, c1: 0.0, c2: 0.0)
+  ex near(eq_bandpass(44100, 1000.0, 2.82).b, 0.0246, 0.0001)
+  ex near(eq_bandpass(44100, 1000.0, 2.82).c1, 1.9311, 0.0001)
+  ex near(eq_bandpass(44100, 1000.0, 2.82).c2, -0.9508, 0.0001)
+{
+  let rate = min(max(float(fs), 4000.0), 384000.0)
+  let fc = max(f, 20.0)
+  if fc >= rate * 0.499 {
+    return Biquad(b: 0.0, c1: 0.0, c2: 0.0)
+  }
+  let w = 2.0 * math_pi * fc / rate
+  let alpha = math_sin(w) / (2.0 * q)
+  let n = 1.0 / (1.0 + alpha)
+  return Biquad(b: alpha * n, c1: 2.0 * math_cos(w) * n, c2: (alpha - 1.0) * n)
+}
+
+// sliders: 10 band positions then the preamp position, all 0..63
+fn eq_make(rate: Int, iso: Bool, sliders: List[Int], on: Bool, limiter: Bool) -> Eq
+  need rate > 0 and len(sliders) == 11
+  ex len(eq_make(44100, false, [31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31], true, false).boost) == 10
+  ex eq_make(44100, false, [31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31], true, false).gains[3] == 0.0
+  ex near(eq_make(44100, false, [0, 31, 31, 31, 31, 31, 31, 31, 31, 31, 47], true, false).gains[0], 2.981, 0.001)
+  ex near(eq_make(44100, false, [0, 31, 31, 31, 31, 31, 31, 31, 31, 31, 47], true, false).pre, 0.501, 0.001)
+  ex near(eq_make(44100, false, [31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31], true, true).decay, 0.99977626, 0.0000001)
+{
+  let fs = eq_freqs(iso)
+  var gains: List[Float] = []
+  var boost: List[Biquad] = []
+  var cut: List[Biquad] = []
+  for i in 0..eq_bands {
+    gains.push(math_db(eq_slider_db(sliders[i])) - 1.0)
+    boost.push(eq_bandpass(rate, fs[i], 2.82))
+    cut.push(eq_bandpass(rate, fs[i], 0.705))
+  }
+  return Eq(rate: rate, on: on, limiter: limiter, pre: math_db(eq_slider_db(sliders[10])), gains: gains,
+            boost: boost, cut: cut, decay: math_pow(0.001, 1.0 / (0.7 * float(rate))))
+}
+
+// filter state for `ch` channels: per channel, per band x1 x2 y1 y2, then one limiter envelope per channel
+fn eq_mem(ch: Int) -> List[Float]
+  need ch >= 1 and ch <= 8
+  ex len(eq_mem(2)) == 82
+  ex eq_mem(1) == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+{
+  var m: List[Float] = []
+  for _i in 0..(ch * (eq_bands * 4 + 1)) {
+    m.push(0.0)
+  }
+  return m
+}
+
+// run the equalizer over an interleaved block with `ch` channels
+fn eq_run(e: Eq, mem: List[Float], xs: List[Float], ch: Int) -> EqRun
+  need ch >= 1 and ch <= 8 and len(mem) == ch * (eq_bands * 4 + 1) and len(xs) % ch == 0
+  ex eq_run(eq_make(44100, false, [31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31], false, false), eq_mem(1), [0.5, -0.25], 1).out == [0.5, -0.25]
+  ex eq_run(eq_make(44100, false, [31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31], true, false), eq_mem(1), [0.5, -0.25], 1).out == [0.5, -0.25]
+  ex eq_run(eq_make(44100, false, [31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 47], true, false), eq_mem(1), [1.0], 1).out == [0.5011872336272722]
+  ex near(eq_run(eq_make(44100, false, [31, 31, 31, 31, 0, 31, 31, 31, 31, 31, 31], true, false), eq_mem(1), [1.0, 0.0, 0.0], 1).out[0], 1.0732092112743097, 1e-9)
+  ex near(eq_run(eq_make(44100, false, [31, 31, 31, 31, 0, 31, 31, 31, 31, 31, 31], true, false), eq_mem(1), [1.0, 0.0, 0.0], 1).out[2], 0.13018993760873465, 1e-9)
+  ex near(eq_run(eq_make(44100, false, [31, 31, 31, 31, 0, 31, 31, 31, 31, 31, 31], true, false), eq_mem(2), [1.0, 0.0, 0.0, 0.0], 2).out[3], 0.0, 1e-20)
+  ex eq_run(eq_make(44100, false, [31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31], true, true), eq_mem(1), [2.0, 0.5], 1).out[0] == 0.93
+  ex near(eq_run(eq_make(44100, false, [31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31], true, true), eq_mem(1), [2.0, 0.5], 1).out[1], 0.2325, 0.001)
+{
+  if not e.on {
+    return EqRun(mem: mem, out: xs)
+  }
+  var ys: List[Float] = []
+  for x in xs {
+    ys.push(x * e.pre)
+  }
+  var st = mem
+  let n = len(ys)
+  let per = eq_bands * 4 + 1
+  for c in 0..ch {
+    for b in 0..eq_bands {
+      let g = e.gains[b]
+      var q = e.cut[b]
+      if g > 0.0 {
+        q = e.boost[b]
+      }
+      let k = q.b * g
+      if k != 0.0 {
+        let at = c * per + b * 4
+        var x1 = st[at]
+        var x2 = st[at + 1]
+        var y1 = st[at + 2]
+        var y2 = st[at + 3]
+        var i = c
+        while i < n {
+          let x = ys[i]
+          let y = (x - x2) * k + q.c1 * y1 + q.c2 * y2 + 1e-30
+          ys[i] = x + y
+          x2 = x1
+          x1 = x
+          y2 = y1
+          y1 = y
+          i = i + ch
+        }
+        st[at] = x1
+        st[at + 1] = x2
+        st[at + 2] = y1
+        st[at + 3] = y2
+      }
+    }
+    if e.limiter {
+      let at = c * per + eq_bands * 4
+      var env = st[at]
+      var i = c
+      while i < n {
+        env = max(abs(ys[i]), env)
+        if env > 0.93 {
+          ys[i] = ys[i] * 0.93 / env
+        }
+        env = env * e.decay + 1e-30
+        i = i + ch
+      }
+      st[at] = env
+    }
+  }
+  return EqRun(mem: st, out: ys)
+}
+
+// the response of the whole equalizer at frequency f, in dB (for drawing the curve)
+fn eq_response_db(e: Eq, f: Float) -> Float
+  need f > 0.0 and f < float(e.rate) / 2.0
+  ex near(eq_response_db(eq_make(44100, false, [31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31], true, false), 1000.0), 0.0, 0.0001)
+  ex near(eq_response_db(eq_make(44100, false, [31, 31, 31, 31, 0, 31, 31, 31, 31, 31, 31], true, false), 1000.0), 12.0, 0.01)
+  ex near(eq_response_db(eq_make(44100, false, [31, 31, 31, 31, 63, 31, 31, 31, 31, 31, 31], true, false), 1000.0), -12.0, 0.01)
+  ex near(eq_response_db(eq_make(44100, false, [31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 47], true, false), 1000.0), -6.0, 0.01)
+{
+  // each band: H(z) = 1 + g b (1 - z^-2) / (1 - c1 z^-1 - c2 z^-2), evaluated at z = e^{jw}
+  let w = 2.0 * math_pi * f / float(e.rate)
+  let c1w = math_cos(w)
+  let s1w = math_sin(w)
+  let c2w = math_cos(2.0 * w)
+  let s2w = math_sin(2.0 * w)
+  var mag = e.pre
+  for b in 0..eq_bands {
+    let g = e.gains[b]
+    var q = e.cut[b]
+    if g > 0.0 {
+      q = e.boost[b]
+    }
+    // numerator g b (1 - e^{-2jw}); denominator 1 - c1 e^{-jw} - c2 e^{-2jw}
+    let nr = g * q.b * (1.0 - c2w)
+    let ni = g * q.b * s2w
+    let dr = 1.0 - q.c1 * c1w - q.c2 * c2w
+    let di = q.c1 * s1w + q.c2 * s2w
+    let den = dr * dr + di * di
+    // 1 + N/D
+    let hr = 1.0 + (nr * dr + ni * di) / den
+    let hi = (ni * dr - nr * di) / den
+    mag = mag * sqrt(hr * hr + hi * hi)
+  }
+  return math_to_db(max(mag, 1e-12))
+}
+
+// --- channels, volume, balance
+
+// any channel count to stereo: mono is copied to both sides, more than two are mixed down
+fn to_stereo(xs: List[Float], ch: Int) -> List[Float]
+  need ch >= 1 and ch <= 8 and len(xs) % ch == 0
+  ex to_stereo([0.5, -0.5], 1) == [0.5, 0.5, -0.5, -0.5]
+  ex to_stereo([0.1, 0.2], 2) == [0.1, 0.2]
+  ex to_stereo([0.4, 0.2, 0.6], 3) == [0.5, 0.4]
+  ex to_stereo([0.2, 0.4, 0.6, 0.8], 4) == [0.4, 0.6000000000000001]
+  ex to_stereo([0.2, 0.4, 0.2, 0.2, 0.6, 0.8], 6) == [0.6000000000000001, 0.8]
+{
+  if ch == 2 {
+    return xs
+  }
+  var out: List[Float] = []
+  if ch == 1 {
+    for x in xs {
+      out.push(x)
+      out.push(x)
+    }
+    return out
+  }
+  // more channels (Windows order: FL FR FC LFE BL BR SL SR): left ones left, right ones right,
+  // centre and LFE to both; then halve
+  var i = 0
+  while i < len(xs) {
+    var l = 0.0
+    var r = 0.0
+    for c in 0..ch {
+      let v = xs[i + c]
+      let side = channel_side(c, ch)
+      if side != 1 {
+        l = l + v
+      }
+      if side != 0 {
+        r = r + v
+      }
+    }
+    out.push(l * 0.5)
+    out.push(r * 0.5)
+    i = i + ch
+  }
+  return out
+}
+
+// which side channel c of a ch-channel frame belongs to: 0 left, 1 right, 2 both (centre, LFE, back centre)
+fn channel_side(c: Int, ch: Int) -> Int
+  need c >= 0 and c < ch
+  ex channel_side(2, 3) == 2
+  ex channel_side(2, 4) == 0
+  ex channel_side(3, 4) == 1
+  ex channel_side(3, 5) == 0
+  ex channel_side(3, 6) == 2
+  ex channel_side(4, 7) == 2
+  ex channel_side(5, 8) == 1
+  ex channel_side(0, 1) == 2
+{
+  if ch == 1 {
+    return 2
+  }
+  if ch == 4 {
+    return c % 2
+  }
+  if c == 2 {
+    return 2
+  }
+  if ch == 5 {
+    if c == 3 {
+      return 0
+    }
+    return c % 2
+  }
+  if c == 3 {
+    return 2
+  }
+  if ch == 7 and c == 4 {
+    return 2
+  }
+  if ch == 7 {
+    return 1 - c % 2
+  }
+  return c % 2
+}
+
+// volume 0..100 (squared, so the slider feels even) and balance -100..100 (Winamp's: the louder side
+// stays at 1, the other is 1 - |balance|), on an interleaved stereo block
+fn volume_apply(xs: List[Float], vol: Int, bal: Int) -> List[Float]
+  need vol >= 0 and vol <= 100 and bal >= -100 and bal <= 100 and len(xs) % 2 == 0
+  ex volume_apply([1.0, 1.0], 100, 0) == [1.0, 1.0]
+  ex volume_apply([1.0, 1.0], 50, 0) == [0.25, 0.25]
+  ex volume_apply([1.0, 1.0], 100, 50) == [0.5, 1.0]
+  ex volume_apply([1.0, 1.0], 100, -100) == [1.0, 0.0]
+  ex volume_apply([1.0, 1.0], 0, 0) == [0.0, 0.0]
+{
+  let v = float(vol) / 100.0
+  let g = v * v
+  var gl = g
+  var gr = g
+  if bal > 0 {
+    gl = g * (1.0 - float(bal) / 100.0)
+  }
+  if bal < 0 {
+    gr = g * (1.0 + float(bal) / 100.0)
+  }
+  if gl == 1.0 and gr == 1.0 {
+    return xs
+  }
+  var out: List[Float] = []
+  var i = 0
+  while i < len(xs) {
+    out.push(xs[i] * gl)
+    out.push(xs[i + 1] * gr)
+    i = i + 2
+  }
+  return out
+}
+
+// left + right of an interleaved stereo block (what the spectrum looks at, as in Winamp)
+fn mono_sum(xs: List[Float]) -> List[Float]
+  need len(xs) % 2 == 0
+  ex mono_sum([0.25, 0.5, -1.0, 0.5]) == [0.75, -0.5]
+  ex mono_sum([]) == []
+{
+  var out: List[Float] = []
+  var i = 0
+  while i < len(xs) {
+    out.push(xs[i] + xs[i + 1])
+    i = i + 2
+  }
+  return out
+}
+
+// --- spectrum: Hann window, 512-point FFT, 75 bands 12 per octave (Winamp's band edges)
+
+record Fft { n: Int, rev: List[Int], cosv: List[Float], sinv: List[Float], win: List[Float], edges: List[Float] }
+
+fn fft_make(n: Int) -> Fft
+  need n == 8 or n == 512
+  ex fft_make(8).rev == [0, 4, 2, 6, 1, 5, 3, 7]
+  ex near(fft_make(8).win[4], 1.0, 1e-12)
+  ex near(fft_make(512).edges[0], 1.0, 1e-12)
+  ex near(fft_make(512).edges[75], 252.6495533454735, 1e-9)
+  ex len(fft_make(512).edges) == 76
+{
+  var bits = 0
+  var k = 1
+  while k < n {
+    k = k * 2
+    bits = bits + 1
+  }
+  var rev: List[Int] = []
+  for i in 0..n {
+    var r = 0
+    var v = i
+    for _b in 0..bits {
+      r = r * 2 + v % 2
+      v = v / 2
+    }
+    rev.push(r)
+  }
+  var cosv: List[Float] = []
+  var sinv: List[Float] = []
+  for i in 0..(n / 2) {
+    let a = -2.0 * math_pi * float(i) / float(n)
+    cosv.push(math_cos(a))
+    sinv.push(math_sin(a))
+  }
+  var win: List[Float] = []
+  for i in 0..n {
+    win.push(0.5 - 0.5 * math_cos(2.0 * math_pi * float(i) / float(n)))
+  }
+  // band k spans FFT bins edges[k] .. edges[k+1]: (2^(k/12) - 1) * 255 / 2^6.25 + 1, as in winamp.exe
+  var edges: List[Float] = []
+  let top = math_pow(2.0, 6.25)
+  for b in 0..76 {
+    edges.push((math_pow(2.0, float(b) / 12.0) - 1.0) * 255.0 / top + 1.0)
+  }
+  return Fft(n: n, rev: rev, cosv: cosv, sinv: sinv, win: win, edges: edges)
+}
+
+// magnitudes of bins 0 .. n/2-1 of the windowed signal (len(xs) == n)
+fn fft_mags(f: Fft, xs: List[Float]) -> List[Float]
+  need len(xs) == f.n
+  ex near(fft_mags(fft_make(8), [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])[0], 4.0, 1e-12)
+  ex near(fft_mags(fft_make(8), [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])[1], 2.0, 1e-12)
+  ex near(fft_mags(fft_make(8), [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])[2], 0.0, 1e-12)
+  ex near(fft_mags(fft_make(8), [0.0, 1.0, 0.0, -1.0, 0.0, 1.0, 0.0, -1.0])[2], 2.0, 1e-12)
+{
+  let n = f.n
+  var re: List[Float] = []
+  var im: List[Float] = []
+  for i in 0..n {
+    re.push(xs[f.rev[i]] * f.win[f.rev[i]])
+    im.push(0.0)
+  }
+  var size = 2
+  while size <= n {
+    let half = size / 2
+    let step = n / size
+    var start = 0
+    while start < n {
+      for j in 0..half {
+        let wr = f.cosv[j * step]
+        let wi = f.sinv[j * step]
+        let a = start + j
+        let b = a + half
+        let tr = re[b] * wr - im[b] * wi
+        let ti = re[b] * wi + im[b] * wr
+        re[b] = re[a] - tr
+        im[b] = im[a] - ti
+        re[a] = re[a] + tr
+        im[a] = im[a] + ti
+      }
+      start = start + size
+    }
+    size = size * 2
+  }
+  var out: List[Float] = []
+  for i in 0..(n / 2) {
+    out.push(sqrt(re[i] * re[i] + im[i] * im[i]))
+  }
+  return out
+}
+
+// 75 band levels 0..16 from the magnitudes of a 512-point FFT of (L + R) samples in -1..1.
+// Sum of the bins inside each band (fractional edges weighted), then a decibel scale: 60 dB of range
+// over the 16 levels, 0 dB = a full-scale sine. (Winamp sums the same way but scales linearly to 0..255;
+// a dB scale shows quiet music better — our choice.)
+fn spectrum_bands(f: Fft, mags: List[Float]) -> List[Float]
+  need len(mags) == f.n / 2 and len(f.edges) == 76
+  ex spectrum_bands(fft_make(512), zeros(256)) == zeros(75)
+  ex spectrum_bands(fft_make(512), with_bin(zeros(256), 100, 256.0))[59] == 16.0
+  ex spectrum_bands(fft_make(512), with_bin(zeros(256), 100, 256.0))[10] == 0.0
+{
+  var out: List[Float] = []
+  for b in 0..75 {
+    let lo = f.edges[b]
+    let hi = max(f.edges[b + 1], lo + 1.0)
+    var sum = 0.0
+    var i = trunc(lo)
+    while float(i) < hi and i < len(mags) {
+      let from = max(float(i), lo)
+      let to = min(float(i + 1), hi)
+      if to > from {
+        sum = sum + mags[i] * (to - from)
+      }
+      i = i + 1
+    }
+    // a full-scale sine (amplitude 1 per channel, L+R = 2) through Hann gives a peak of n/2 = 256
+    let level = sum / 256.0
+    var v = 0.0
+    if level > 0.000001 {
+      v = (math_to_db(level) + 60.0) / 60.0 * 16.0
+    }
+    out.push(min(max(v, 0.0), 16.0))
+  }
+  return out
+}
+
+fn zeros(n: Int) -> List[Float]
+  need n >= 0
+  ex zeros(2) == [0.0, 0.0]
+{
+  var out: List[Float] = []
+  for _i in 0..n {
+    out.push(0.0)
+  }
+  return out
+}
+
+fn with_bin(xs: List[Float], i: Int, v: Float) -> List[Float]
+  need i >= 0 and i < len(xs)
+  ex with_bin([0.0, 0.0], 1, 2.0) == [0.0, 2.0]
+{
+  var out = xs
+  out[i] = v
+  return out
+}
+
+// --- the analyzer display: bars fall, peaks hang and fall faster and faster (Winamp's rules)
+
+record Bars { level: List[Float], peak: List[Float], speed: List[Float] }
+
+fn bars_new(n: Int) -> Bars
+  need n >= 0
+  ex bars_new(2) == Bars(level: [0.0, 0.0], peak: [0.0, 0.0], speed: [0.0, 0.0])
+{
+  return Bars(level: zeros(n), peak: zeros(n), speed: zeros(n))
+}
+
+// one frame: a bar jumps up to its new value or falls by `fall`; a peak is caught when reached
+// (its speed starts at 3/16 of a level) and otherwise falls with the speed growing by `accel` each frame
+fn bars_step(old: Bars, now: List[Float], fall: Float, accel: Float) -> Bars
+  need len(now) == len(old.level) and len(old.peak) == len(now) and len(old.speed) == len(now)
+  ex bars_step(bars_new(1), [5.0], 0.75, 1.1) == Bars(level: [5.0], peak: [5.0], speed: [0.1875])
+  ex bars_step(Bars(level: [5.0], peak: [5.0], speed: [0.1875]), [0.0], 0.75, 1.1) == Bars(level: [4.25], peak: [4.8125], speed: [0.20625000000000002])
+  ex bars_step(Bars(level: [0.5], peak: [0.1], speed: [1.0]), [0.0], 0.75, 1.1) == Bars(level: [0.0], peak: [0.0], speed: [1.1])
+{
+  var level: List[Float] = []
+  var peak: List[Float] = []
+  var speed: List[Float] = []
+  for i in 0..len(now) {
+    let l = max(now[i], old.level[i] - fall)
+    level.push(max(l, 0.0))
+    if now[i] >= old.peak[i] {
+      peak.push(now[i])
+      speed.push(0.1875)
+    } else {
+      peak.push(max(old.peak[i] - old.speed[i], 0.0))
+      speed.push(old.speed[i] * accel)
+    }
+  }
+  return Bars(level: level, peak: peak, speed: speed)
+}
+
+// the classic "thick" bars: 75 bands averaged in fours -> 19 (the last one has three)
+fn bars_thick(xs: List[Float]) -> List[Float]
+  need len(xs) == 75
+  ex len(bars_thick(zeros(75))) == 19
+  ex bars_thick(with_bin(zeros(75), 74, 3.0))[18] == 1.0
+  ex bars_thick(with_bin(zeros(75), 1, 4.0))[0] == 1.0
+{
+  var out: List[Float] = []
+  var i = 0
+  while i < 75 {
+    var sum = 0.0
+    var n = 0
+    var j = i
+    while j < i + 4 and j < 75 {
+      sum = sum + xs[j]
+      n = n + 1
+      j = j + 1
+    }
+    out.push(sum / float(n))
+    i = i + 4
+  }
+  return out
+}
+
+// the oscilloscope: `points` values -1..1 from a mono block (each the mean of its slice), halved because L+R
+fn scope_points(xs: List[Float], points: Int) -> List[Float]
+  need points > 0
+  ex scope_points([1.0, 1.0, -1.0, -1.0], 2) == [0.5, -0.5]
+  ex scope_points([], 3) == [0.0, 0.0, 0.0]
+  ex scope_points([4.0, 4.0], 1) == [1.0]
+{
+  var out: List[Float] = []
+  let n = len(xs)
+  for p in 0..points {
+    let a = p * n / points
+    let b = max((p + 1) * n / points, a + 1)
+    var sum = 0.0
+    var k = 0
+    var i = a
+    while i < b and i < n {
+      sum = sum + xs[i]
+      k = k + 1
+      i = i + 1
+    }
+    var v = 0.0
+    if k > 0 {
+      v = sum / float(k) * 0.5
+    }
+    out.push(min(max(v, -1.0), 1.0))
+  }
+  return out
+}

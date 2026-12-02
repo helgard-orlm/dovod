@@ -28,6 +28,8 @@ extern fn files_append(path: Text, text: Text) -> Bool uses fs_write
 extern fn files_rename(from: Text, to: Text) -> Bool uses fs_write // false if `to` exists: never replaces
 extern fn files_delete(path: Text) -> Bool uses files_delete       // a file or an EMPTY folder
 extern fn files_cwd() -> Text uses fs_read                         // the current folder ("/" separators)
+extern fn files_read_part(path: Text, at: Int, n: Int) -> Opt[Text] uses fs_read   // n bytes from `at` (negative: from the end)
+  need n >= 0 and n <= 67108864
 
 // the names in a folder, sorted (no "." or ".."); none if it is not a readable folder
 fn files_list(path: Text) -> Opt[List[Text]] uses fs_read {

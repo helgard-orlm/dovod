@@ -11,6 +11,13 @@
 #endif
 
 // a NUL-terminated copy, or NULL if the path holds a NUL byte (it would silently name another file)
+#ifdef _WIN32
+#define _fseeki64_dv(f, o, w) _fseeki64((f), (o), (w))
+#define _ftelli64_dv(f) _ftelli64(f)
+#else
+#define _fseeki64_dv(f, o, w) fseeko((f), (off_t)(o), (w))
+#define _ftelli64_dv(f) ((int64_t)ftello(f))
+#endif
 static char* dv_files_cpath(dv_text p) {
     if (p.n == 0 || memchr(p.p, 0, (size_t)p.n)) return NULL;
     char* c = dv_alloc((size_t)p.n + 1); memcpy(c, p.p, (size_t)p.n); c[p.n] = 0; return c;
@@ -121,6 +128,32 @@ static bool dv_files_append(dv_text p, dv_text t) {
     bool ok = t.n == 0 || fwrite(t.p, 1, (size_t)t.n, f) == (size_t)t.n;
     if (fclose(f) != 0) ok = false;
     return ok;
+}
+
+// up to n bytes from byte `at` (negative `at`: counted from the end); none if the file cannot be read
+static O_Text dv_files_read_part(dv_text p, int64_t at, int64_t n) {
+    O_Text r = {0};
+#ifdef _WIN32
+    wchar_t* w = dv_files_wpath(p); if (!w) return r;
+    FILE* f = _wfopen(w, L"rb"); free(w);
+#else
+    char* c = dv_files_cpath(p); if (!c) return r;
+    FILE* f = fopen(c, "rb"); free(c);
+#endif
+    if (!f) return r;
+    if (_fseeki64_dv(f, 0, SEEK_END) != 0) { fclose(f); return r; }
+    int64_t size = _ftelli64_dv(f);
+    int64_t from = at < 0 ? size + at : at;
+    if (from < 0) from = 0;
+    if (from > size) from = size;
+    int64_t k = n; if (k > size - from) k = size - from;
+    _fseeki64_dv(f, from, SEEK_SET);
+    char* b = malloc((size_t)(k > 0 ? k : 1));
+    if (!b) { fclose(f); dv_trap("out of memory", "files_read_part"); }
+    size_t got = k > 0 ? fread(b, 1, (size_t)k, f) : 0;
+    fclose(f);
+    r.has = true; r.v = dv_text_new(b, (int64_t)got); free(b);
+    return r;
 }
 
 // move/rename; refuses when `to` already exists (never replaces a file silently)
