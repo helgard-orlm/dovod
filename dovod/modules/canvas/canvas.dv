@@ -1,0 +1,205 @@
+// Module `canvas`: one window the program draws in itself — rectangles, lines, gradients, text — and the
+// mouse, wheel, keys and dropped files that come back (Windows; drawing by GDI, so one .exe, no DLLs).
+// Use it when the look matters (a player, a gauge, a game board); for forms and tables `ui` is simpler.
+//
+// The program describes the WHOLE picture as a value and shows it again after every change:
+//
+//   fn view(m: Model) -> List[CanvasDraw]        // pure: examples can pin the screen down
+//   fn main() uses canvas {
+//     let _ok = canvas_open("Title", 300, 200)    // the drawing area in logical pixels
+//     var m = start()
+//     while true {
+//       canvas_show(view(m))
+//       let ev = canvas_next(30)                  // waits at most 30 ms; CanvasTick = nothing happened
+//       if ev == CanvasClosed { break }
+//       m = update(m, ev)
+//     }
+//   }
+//
+// Coordinates are logical pixels from the top-left corner of the drawing area; the window shows them
+// `canvas_zoom` percent large (default: 200% at 96 dpi, more on a high-dpi screen), so a 275x116 layout
+// is readable on a modern screen. Events come back in the same logical pixels.
+// Colours are 0xRRGGBB. Text: `size` is the letter height in logical pixels, `flags` add up:
+// canvas_bold, canvas_center, canvas_right, canvas_mono; text that does not fit its box ends in "…".
+// Key names: SPACE LEFT RIGHT UP DOWN PGUP PGDN HOME END ESC ENTER DEL BACKSPACE TAB F1..F12, letters A–Z,
+// digits 0–9, and + - , . / [ ]; with "ctrl+" / "shift+" / "alt+" in front.
+// The native side keeps only the last picture (to repaint the window) and a queue of events.
+module canvas
+effect canvas "open a window, draw in it and read the mouse, keys and dropped files (Windows)"
+native "canvas.h"
+  targets win64, win32
+  links "-lgdi32", "-luser32", "-lcomdlg32", "-lshell32", "-lmsimg32"
+  gui
+
+const canvas_bold: Int = 1
+const canvas_center: Int = 2
+const canvas_right: Int = 4
+const canvas_mono: Int = 8
+
+enum CanvasDraw {
+  CanvasRect(x: Int, y: Int, w: Int, h: Int, color: Int)              // filled
+  CanvasBox(x: Int, y: Int, w: Int, h: Int, color: Int)               // a 1-pixel outline
+  CanvasLine(x1: Int, y1: Int, x2: Int, y2: Int, color: Int)
+  CanvasGrad(x: Int, y: Int, w: Int, h: Int, top: Int, bottom: Int)   // filled, top colour to bottom colour
+  CanvasText(x: Int, y: Int, w: Int, h: Int, text: Text, color: Int, size: Int, flags: Int)   // centred vertically in the box
+}
+
+enum CanvasEv {
+  CanvasTick                                   // nothing happened within the wait
+  CanvasDown(x: Int, y: Int, right: Bool)      // a mouse button went down
+  CanvasUp(x: Int, y: Int)
+  CanvasMove(x: Int, y: Int)                   // the mouse moved (several moves in a row come as the last one)
+  CanvasDouble(x: Int, y: Int)                 // a double click (after its CanvasDown)
+  CanvasWheel(x: Int, y: Int, up: Bool)
+  CanvasKey(name: Text)
+  CanvasDrop(paths: List[Text])                // files dropped on the window
+  CanvasSize(w: Int, h: Int)                   // the user resized the window: the new drawing area
+  CanvasClosed                                 // the close button; the program decides what to do
+}
+
+extern fn canvas_open(title: Text, w: Int, h: Int) -> Bool uses canvas
+  need w > 0 and h > 0 and w <= 4000 and h <= 4000
+extern fn canvas_resize(w: Int, h: Int) uses canvas          // change the drawing area (logical pixels)
+  need w > 0 and h > 0 and w <= 4000 and h <= 4000
+extern fn canvas_zoom(pct: Int) uses canvas                  // how large a logical pixel is
+  need pct >= 50 and pct <= 800
+extern fn canvas_zoom_now() -> Int uses canvas
+extern fn canvas_title(text: Text) uses canvas
+extern fn canvas_draw_raw(ops: List[Int], texts: List[Text]) uses canvas   // raw; use canvas_show
+extern fn canvas_event_raw(wait_ms: Int) -> Text uses canvas                // raw; use canvas_next
+  need wait_ms >= 0 and wait_ms <= 1000
+extern fn canvas_text_width(text: Text, size: Int, flags: Int) -> Int uses canvas   // logical pixels
+extern fn canvas_pick(many: Bool, filter: Text) -> List[Text] uses canvas   // "Open" dialog; [] = cancelled
+extern fn canvas_pick_folder() -> Opt[Text] uses canvas
+extern fn canvas_pick_save(name: Text, filter: Text) -> Opt[Text] uses canvas
+extern fn canvas_close() uses canvas
+
+fn canvas_show(picture: List[CanvasDraw]) uses canvas {
+  var texts: List[Text] = []
+  var ops: List[Int] = []
+  for d in picture {
+    ops = ops + canvas_op(d, len(texts))
+    match d {
+      CanvasText(text) => { texts.push(text) }
+      CanvasRect, CanvasBox, CanvasLine, CanvasGrad => { }
+    }
+  }
+  canvas_draw_raw(ops, texts)
+}
+
+fn canvas_next(wait_ms: Int) -> CanvasEv uses canvas
+  need wait_ms >= 0 and wait_ms <= 1000
+{
+  return canvas_parse(canvas_event_raw(wait_ms))
+}
+
+// one drawing command as 8 numbers: kind, then its fields; a text refers to its place in the text list
+fn canvas_op(d: CanvasDraw, text_at: Int) -> List[Int]
+  ex canvas_op(CanvasRect(x: 1, y: 2, w: 3, h: 4, color: 0xff0000), 0) == [1, 1, 2, 3, 4, 16711680, 0, 0]
+  ex canvas_op(CanvasBox(x: 1, y: 2, w: 3, h: 4, color: 5), 0) == [2, 1, 2, 3, 4, 5, 0, 0]
+  ex canvas_op(CanvasLine(x1: 1, y1: 2, x2: 3, y2: 4, color: 5), 0) == [3, 1, 2, 3, 4, 5, 0, 0]
+  ex canvas_op(CanvasGrad(x: 1, y: 2, w: 3, h: 4, top: 5, bottom: 6), 0) == [5, 1, 2, 3, 4, 5, 6, 0]
+  ex canvas_op(CanvasText(x: 1, y: 2, w: 30, h: 9, text: "hi", color: 7, size: 8, flags: 3), 4) == [4, 1, 2, 30, 9, 7, 8 + 3 * 256, 4]
+{
+  match d {
+    CanvasRect(x, y, w, h, color) => { return [1, x, y, w, h, color, 0, 0] }
+    CanvasBox(x, y, w, h, color) => { return [2, x, y, w, h, color, 0, 0] }
+    CanvasLine(x1, y1, x2, y2, color) => { return [3, x1, y1, x2, y2, color, 0, 0] }
+    CanvasGrad(x, y, w, h, top, bottom) => { return [5, x, y, w, h, top, bottom, 0] }
+    CanvasText(x, y, w, h, color, size, flags) => { return [4, x, y, w, h, color, size + flags * 256, text_at] }
+  }
+}
+
+// "a b c" -> the numbers; none if any is not a number or there are not exactly n
+fn canvas_ints(t: Text, n: Int) -> Opt[List[Int]]
+  ex canvas_ints("3 -4", 2) == some([3, -4])
+  ex canvas_ints("3 x", 2) == none
+  ex canvas_ints("3", 2) == none
+{
+  let parts = split(t, " ")
+  if len(parts) != n {
+    return none
+  }
+  var out: List[Int] = []
+  for p in parts {
+    match parse_int(p) {
+      some(v) => { out.push(v) }
+      none => { return none }
+    }
+  }
+  return some(out)
+}
+
+fn canvas_parse(raw: Text) -> CanvasEv
+  ex canvas_parse("tick") == CanvasTick
+  ex canvas_parse("down 10 20 0") == CanvasDown(x: 10, y: 20, right: false)
+  ex canvas_parse("down 10 20 1") == CanvasDown(x: 10, y: 20, right: true)
+  ex canvas_parse("up 1 2") == CanvasUp(x: 1, y: 2)
+  ex canvas_parse("move 5 6") == CanvasMove(x: 5, y: 6)
+  ex canvas_parse("dbl 7 8") == CanvasDouble(x: 7, y: 8)
+  ex canvas_parse("wheel 1 2 1") == CanvasWheel(x: 1, y: 2, up: true)
+  ex canvas_parse("wheel 1 2 0") == CanvasWheel(x: 1, y: 2, up: false)
+  ex canvas_parse("key ctrl+O") == CanvasKey(name: "ctrl+O")
+  ex canvas_parse("drop C:/a.mp3\nC:/b c.mp3") == CanvasDrop(paths: ["C:/a.mp3", "C:/b c.mp3"])
+  ex canvas_parse("size 275 300") == CanvasSize(w: 275, h: 300)
+  ex canvas_parse("closed") == CanvasClosed
+  ex canvas_parse("down 1") == CanvasTick
+  ex canvas_parse("up x 2") == CanvasTick
+  ex canvas_parse("move 1") == CanvasTick
+  ex canvas_parse("dbl") == CanvasTick
+  ex canvas_parse("wheel 1 2") == CanvasTick
+  ex canvas_parse("size 1") == CanvasTick
+  ex canvas_parse("what") == CanvasTick
+  ex canvas_parse("what 1") == CanvasTick
+{
+  match find(raw, " ") {
+    none => {
+      if raw == "closed" {
+        return CanvasClosed
+      }
+      return CanvasTick
+    }
+    some(i) => {
+      let kind = slice(raw, 0, i)
+      let rest = slice(raw, i + 1, len(raw))
+      match kind {
+        "key" => { return CanvasKey(name: rest) }
+        "drop" => { return CanvasDrop(paths: split(rest, "\n")) }
+        "down", "wheel" => {
+          match canvas_ints(rest, 3) {
+            some(v) => {
+              if kind == "down" {
+                return CanvasDown(x: v[0], y: v[1], right: v[2] == 1)
+              }
+              return CanvasWheel(x: v[0], y: v[1], up: v[2] == 1)
+            }
+            none => { return CanvasTick }
+          }
+        }
+        "up", "move", "dbl", "size" => {
+          match canvas_ints(rest, 2) {
+            some(v) => { return canvas_two(kind, v[0], v[1]) }
+            none => { return CanvasTick }
+          }
+        }
+        else => { return CanvasTick }
+      }
+    }
+  }
+}
+
+fn canvas_two(kind: Text, a: Int, b: Int) -> CanvasEv
+  ex canvas_two("up", 1, 2) == CanvasUp(x: 1, y: 2)
+  ex canvas_two("move", 1, 2) == CanvasMove(x: 1, y: 2)
+  ex canvas_two("dbl", 1, 2) == CanvasDouble(x: 1, y: 2)
+  ex canvas_two("size", 1, 2) == CanvasSize(w: 1, h: 2)
+  ex canvas_two("other", 1, 2) == CanvasTick
+{
+  match kind {
+    "up" => { return CanvasUp(x: a, y: b) }
+    "move" => { return CanvasMove(x: a, y: b) }
+    "dbl" => { return CanvasDouble(x: a, y: b) }
+    "size" => { return CanvasSize(w: a, h: b) }
+    else => { return CanvasTick }
+  }
+}

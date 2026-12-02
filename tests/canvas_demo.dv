@@ -1,0 +1,31 @@
+use canvas
+fn view(n: Int, mx: Int, my: Int) -> List[CanvasDraw]
+  ex len(view(0, 0, 0)) == 6
+{
+  return [CanvasGrad(x: 0, y: 0, w: 275, h: 116, top: 0x2a2a40, bottom: 0x0a0a14),
+          CanvasBox(x: 4, y: 4, w: 267, h: 108, color: 0x50506a),
+          CanvasText(x: 10, y: 10, w: 255, h: 14, text: "Довод-плеер: кадр " + show(n), color: 0x00ff66, size: 9, flags: canvas_bold),
+          CanvasRect(x: 10, y: 40, w: n % 200 + 1, h: 8, color: 0xff8800),
+          CanvasLine(x1: 10, y1: 60, x2: mx, y2: my, color: 0xffffff),
+          CanvasText(x: 10, y: 90, w: 255, h: 14, text: "мышь " + show(mx) + "," + show(my), color: 0xcccccc, size: 8, flags: canvas_mono)]
+}
+fn main() uses io, canvas {
+  let _ok = canvas_open("Довод canvas", 275, 116)
+  var n = 0
+  var mx = 0
+  var my = 0
+  while n < 3000 {
+    canvas_show(view(n, mx, my))
+    let ev = canvas_next(10)
+    match ev {
+      CanvasMove(x, y) => {
+        mx = x
+        my = y
+      }
+      CanvasClosed => { n = 100000 }
+      CanvasKey(name) => { print("key " + name) }
+      CanvasTick, CanvasDown, CanvasUp, CanvasDouble, CanvasWheel, CanvasDrop, CanvasSize => { }
+    }
+    n = n + 1
+  }
+}

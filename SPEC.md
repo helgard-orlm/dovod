@@ -223,7 +223,7 @@ data, copy it: `var mine = param`.
 
 ## Expressions
 
-Literals: `42` `3.5` `1e9` `2.5e-3` `true` `false` `"text\n"` (escapes `\n \t \r \\ \" \0 \xNN` with NN in 00..7F) `[1, 2, 3]` `{"k": 1}` `none` `some(x)`.
+Literals: `42` `0xff8800` (hex Int) `3.5` `1e9` `2.5e-3` `true` `false` `"text\n"` (escapes `\n \t \r \\ \" \0 \xNN` with NN in 00..7F) `[1, 2, 3]` `{"k": 1}` `none` `some(x)`.
 `'a'` is an Int: the byte value of one ASCII character (`'0'` = 48, `'\n'`, `'\\'`, `'\''`) — for `byte(t, i) == '/'`.
 `[]` and `none` take their type from where they stand (a parameter, a field, a `return`); annotate a `let`.
 Constructors always name their fields: `Point(x: 1.0, y: 2.0)`, `Rect(w: 2.0, h: 3.0)`, `Dot`.

@@ -66,7 +66,7 @@ TOP_ITEMS = ('fn', 'record', 'enum', 'const', 'use', 'module', 'effect', 'native
 
 TOK_RE = re.compile(r'''
  (?P<ws>[ \t\r]+)|(?P<com>//[^\n]*)|(?P<nl>\n)|
- (?P<float>\d+\.\d+(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)|(?P<int>\d+)|
+ (?P<float>\d+\.\d+(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)|(?P<int>0x[0-9A-Fa-f]+|\d+)|
  (?P<id>[A-Za-z_][A-Za-z0-9_]*)|
  (?P<str>"(?:[^"\\\n]|\\.)*")|(?P<chr>'(?:[^'\\\n]|\\.)')|
  (?P<op>->|=>|==|!=|<=|>=|\.\.|[-+*/%<>=(){}\[\],:.?])
@@ -193,7 +193,7 @@ def lex(src, file):
                                        "it is an Int (the byte value); for other bytes write the number"))
                 toks.append(Tok('int', ord(ch), file, line, col, pos))
             elif kind == 'int':
-                v = int(val)
+                v = int(val, 16) if val.startswith('0x') else int(val)
                 if v > 2 ** 63 - 1:
                     raise DvError(Diag('E-SYNTAX', file, line, col, "integer literal does not fit Int (64-bit)"))
                 toks.append(Tok('int', v, file, line, col, pos))
