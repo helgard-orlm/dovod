@@ -10,6 +10,7 @@ EFFECT_DOC = {
     'env': 'read command-line arguments and environment variables', 'clock': 'read the clock', 'rand': 'use randomness',
 }
 OI, OF, OT, LT = ('Opt', 'Int'), ('Opt', 'Float'), ('Opt', 'Text'), ('List', 'Text')
+LI, LF = ('List', 'Int'), ('List', 'Float')
 
 # name: (param types, return type, effect)
 BUILTINS = {
@@ -488,16 +489,16 @@ class Checker:
     def check_extern(self, f):
         """An extern fn: its body is native code. Only simple types cross the border."""
         n = f.node
-        ok = ('Int', 'Float', 'Bool', 'Text', OI, OF, OT, LT)
+        ok = ('Int', 'Float', 'Bool', 'Text', OI, OF, OT, LT, LI, LF)
         for pn, pt, node in n.params:
             if pt not in ok:
                 self.err('E-MODULE', node, f"an extern parameter cannot be {tystr(pt)}",
-                         "across the native border go only Int, Float, Bool, Text, Opt[Int|Float|Text], List[Text]; "
+                         "across the native border go only Int, Float, Bool, Text, Opt[Int|Float|Text], List[Int|Float|Text]; "
                          "build richer types in Dovod code on top (e.g. serialise to Text)")
             self.lookup(pn).used = True
         if f.ret != 'Void' and f.ret not in ok:
             self.err('E-MODULE', n, f"an extern function cannot return {tystr(f.ret)}",
-                     "return Int, Float, Bool, Text, Opt[Int|Float|Text] or List[Text] and parse it in Dovod")
+                     "return Int, Float, Bool, Text, Opt[Int|Float|Text] or List[Int|Float|Text] and parse it in Dovod")
         if n.gives:
             self.err('E-MODULE', n.gives[0], "`give` on an extern would be checked against native code nobody examples",
                      "wrap the extern in a Dovod function and put the `give` there")

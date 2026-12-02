@@ -47,7 +47,8 @@ fn relay_parse(raw: Text) -> RelayState        // ordinary Dovod: examples, stre
    A module may `use` other modules; effects travel up by the normal rule (`uses` lists exactly what a
    function does, itself or through callees).
 3. **Only simple values cross the border.** `extern` parameters and results are `Int`, `Float`, `Bool`,
-   `Text`, `Opt[Int|Float|Text]`, `List[Text]`. Anything richer is built in Dovod on top — parse a `Text`
+   `Text`, `Opt[Int|Float|Text]`, `List[Int|Float|Text]` (numbers in bulk — audio samples, pixels — cross as
+   `List[Int]`/`List[Float]`, not as Text to be parsed). Anything richer is built in Dovod on top — parse a `Text`
    into an enum, serialise a record tree into a `Text` — where it can carry examples. (On a future
    no-heap target: only `Int`, `Float`, `Bool`.)
    An `extern` may use a core effect when that is what it really does: `files_size` is `uses fs_read`,
@@ -66,7 +67,8 @@ fn relay_parse(raw: Text) -> RelayState        // ordinary Dovod: examples, stre
 
 - `extern fn NAME(...)` is the C function `static RET dv_NAME(args)`. Types: `int64_t`, `double`, `bool`,
   `dv_text {char* p; int64_t n}` (UTF-8 bytes, **not** NUL-terminated), `O_Int / O_Float / O_Text
-  {bool has; T v}`, `L_Text {dv_text* p; int64_t n, cap}`.
+  {bool has; T v}`, `L_Text {dv_text* p; int64_t n, cap}`,
+  `L_Int {int64_t* p; ...}`, `L_Float {double* p; ...}` (a result list: `p = dv_alloc(n * sizeof *p)`, `n = cap = n`).
 - **Arguments are borrowed:** do not free them, do not keep pointers to them after returning (copy what
   you need). **Results are owned by the caller:** make them with `dv_text_new(ptr, n)`, `L_Text_push`.
 - Report impossible states with `dv_trap("message", "where")`; report expected failures as values

@@ -1,0 +1,108 @@
+// Module `audio`: decode sound files to samples and play samples through the speakers (Windows).
+// Decoding is done by Media Foundation (mp3, aac/m4a, flac, wav, wma — whatever Windows can play),
+// output by WASAPI in shared mode, so the .exe needs no DLLs. Samples are Float, -1.0..1.0, interleaved
+// (L, R, L, R, ...). Everything between decoding and the speakers — volume, balance, an equalizer,
+// a spectrum — is the program's own Dovod code, where it can carry examples.
+//
+//   use audio
+//   let h = audio_open("C:/music/a.mp3")            // 0 = failed: audio_error() says why
+//   let info = audio_info(h)                         // AudioInfo: rate, channels, length in ms
+//   let _ok = audio_out_open(info.rate, 2)          // the speakers, at the file's rate
+//   while true {
+//     if audio_out_free() >= 1024 {                  // frames the device can take now
+//       let xs = audio_read(h, 1024)                 // up to 1024 frames; [] = the end of the file
+//       if len(xs) == 0 { break }
+//       let _w = audio_out_write(to_stereo(xs, info.channels))
+//     }
+//     ... handle the window, draw the spectrum ...
+//   }
+//
+// Nothing here waits: `audio_read` decodes at most what was asked, `audio_out_write` copies into the
+// device buffer (false = it does not fit yet: wait and try again). The device buffer holds
+// `audio_out_latency()` ms; keep it fed more often than that or the sound stutters.
+// Position: `audio_out_pos()` is the time of the sample the listener hears NOW (device clock + the
+// offset given to `audio_out_flush`), which is what a seek bar and a spectrum must follow.
+// Like Winamp's out_wasapi: shared mode, Windows converts the rate/format (AUTOCONVERTPCM).
+// Tests: DOVOD_AUDIO_NULL=1 plays into a silent clock (no device needed); DOVOD_AUDIO_DUMP=out.wav also
+// writes every frame that goes to the device into a WAV file; DOVOD_AUDIO_LOG=log.txt logs each call.
+module audio
+effect audio "decode sound files and play sound through the speakers"
+native "audio.h"
+  targets win64, win32
+  links "-lmfreadwrite", "-lmfplat", "-lmfuuid", "-lole32", "-loleaut32", "-luuid", "-lpropsys", "-lshell32"
+
+record AudioInfo { rate: Int, channels: Int, ms: Int }
+
+extern fn audio_open(path: Text) -> Int uses audio            // a decoder handle; 0 = failed (audio_error)
+extern fn audio_error() -> Text uses audio                    // why the last call failed
+extern fn audio_info_raw(h: Int) -> Text uses audio           // raw; use audio_info
+extern fn audio_read(h: Int, frames: Int) -> List[Float] uses audio   // up to `frames` frames, [] at the end
+  need frames > 0 and frames <= 65536
+extern fn audio_seek(h: Int, ms: Int) -> Bool uses audio      // the next read starts here
+  need ms >= 0
+extern fn audio_close(h: Int) uses audio
+extern fn audio_tags_raw(path: Text) -> List[Text] uses audio // raw; use audio_tags
+
+extern fn audio_out_open(rate: Int, channels: Int) -> Bool uses audio   // the default speakers; reopen to change rate
+  need rate >= 4000 and rate <= 384000 and channels >= 1 and channels <= 8
+extern fn audio_out_close() uses audio
+extern fn audio_out_free() -> Int uses audio                  // frames that fit into the device buffer now
+extern fn audio_out_write(samples: List[Float]) -> Bool uses audio      // all or nothing
+extern fn audio_out_pos() -> Int uses audio                   // ms of what is heard now
+extern fn audio_out_flush(ms: Int) uses audio                 // drop what is buffered; the clock restarts at `ms`
+  need ms >= 0
+extern fn audio_out_pause(on: Bool) uses audio
+extern fn audio_out_latency() -> Int uses audio               // the device buffer, ms
+extern fn audio_out_buffered() -> Int uses audio              // frames written but not heard yet
+
+fn audio_info(h: Int) -> AudioInfo uses audio {
+  return audio_parse_info(audio_info_raw(h))
+}
+
+// tags Windows knows for the file: title, artist, album, year, track, genre (missing ones are "")
+fn audio_tags(path: Text) -> Map[Text, Text] uses audio {
+  return audio_parse_tags(audio_tags_raw(path))
+}
+
+fn audio_parse_info(raw: Text) -> AudioInfo
+  ex audio_parse_info("44100 2 215000") == AudioInfo(rate: 44100, channels: 2, ms: 215000)
+  ex audio_parse_info("48000 1 0") == AudioInfo(rate: 48000, channels: 1, ms: 0)
+  ex audio_parse_info("junk") == AudioInfo(rate: 0, channels: 0, ms: 0)
+  ex audio_parse_info("44100 2 x") == AudioInfo(rate: 0, channels: 0, ms: 0)
+  ex audio_parse_info("44100 x 5") == AudioInfo(rate: 0, channels: 0, ms: 0)
+  ex audio_parse_info("x 2 5") == AudioInfo(rate: 0, channels: 0, ms: 0)
+{
+  let f = split(raw, " ")
+  if len(f) != 3 {
+    return AudioInfo(rate: 0, channels: 0, ms: 0)
+  }
+  match parse_int(f[0]) {
+    none => { return AudioInfo(rate: 0, channels: 0, ms: 0) }
+    some(r) => {
+      match parse_int(f[1]) {
+        none => { return AudioInfo(rate: 0, channels: 0, ms: 0) }
+        some(c) => {
+          match parse_int(f[2]) {
+            none => { return AudioInfo(rate: 0, channels: 0, ms: 0) }
+            some(m) => { return AudioInfo(rate: r, channels: c, ms: m) }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn audio_parse_tags(lines: List[Text]) -> Map[Text, Text]
+  ex audio_parse_tags(["title=Song", "artist=Band"]) == {"artist": "Band", "title": "Song"}
+  ex audio_parse_tags(["title=a=b", "junk"]) == {"title": "a=b"}
+  ex audio_parse_tags([]) == {}
+{
+  var out: Map[Text, Text] = {}
+  for line in lines {
+    match find(line, "=") {
+      some(i) => { out[slice(line, 0, i)] = slice(line, i + 1, len(line)) }
+      none => { }
+    }
+  }
+  return out
+}
