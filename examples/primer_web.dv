@@ -1,0 +1,513 @@
+// Primer-web — Primer as a web site: the same arithmetic (`use "primer.dv"`), but the counting is done
+// by the server for every visitor, plus a picture: a prime p drawn as a circle with p rays at equal angles.
+// Run:    dovod run examples/primer_web.dv            (serves http://<this computer>:8923/ to the local network)
+// The page is primer_web.html next to the program (read once at start).
+//
+// One request at a time (module `web`). Between requests the server sieves one piece (2^20 numbers) of
+// one running job, taking the jobs in turn, so several visitors share the processor fairly.
+// A job nobody asked about for a minute stops; a finished job is forgotten after an hour (its list file too).
+use "primer.dv"
+use web
+use math
+use files
+
+const site_port: Int = 8923
+const max_running: Int = 4
+const idle_ms: Int = 60000
+const forget_ms: Int = 3600000
+const ray_max: Int = 20000
+const save_span: Int = 100000000          // a list for download only for ranges of at most 10^8 numbers
+const page_name: Text = "primer_web.html"
+const jobs_dir: Text = "jobs"
+
+record Job { id: Int, run: Run, seen: Int }
+record Site { jobs: List[Job], next_id: Int }
+record Step { ans: WebAnswer, site: Site }
+
+// ---------- JSON by hand (the answers are small and flat) ----------
+
+fn jstr(t: Text) -> Text
+  ex jstr("a\"b\\c") == "\"a\\\"b\\\\c\""
+  ex jstr("x\ny") == "\"x\\ny\""
+{
+  return "\"" + replace(replace(replace(t, "\\", "\\\\"), "\"", "\\\""), "\n", "\\n") + "\""
+}
+
+fn jtexts(ts: List[Text]) -> Text
+  ex jtexts(["a", "b"]) == "[\"a\",\"b\"]"
+  ex jtexts([]) == "[]"
+{
+  var parts: List[Text] = []
+  for t in ts {
+    parts.push(jstr(t))
+  }
+  return "[" + join(parts, ",") + "]"
+}
+
+// Int lists go out as text: JavaScript numbers lose digits past 2^53
+fn jints(xs: List[Int]) -> Text
+  ex jints([2, 3]) == "[\"2\",\"3\"]"
+  ex jints([]) == "[]"
+{
+  var parts: List[Text] = []
+  for x in xs {
+    parts.push("\"" + show(x) + "\"")
+  }
+  return "[" + join(parts, ",") + "]"
+}
+
+fn jerr(msg: Text) -> WebAnswer
+  ex jerr("x") == web_json(200, "{\"error\":\"x\"}")
+{
+  return web_json(200, "{\"error\":" + jstr(msg) + "}")
+}
+
+// ---------- the picture ----------
+
+// x >= 0 with two decimals: 3.14159 -> "3.14"
+fn fix2(x: Float) -> Text
+  need x >= 0.0
+  ex fix2(3.14159) == "3.14"
+  ex fix2(15.0) == "15.00"
+  ex fix2(0.004) == "0.00"
+  ex fix2(2.999) == "3.00"
+  ex fix2(7.05) == "7.05"
+{
+  let k = math_round(x * 100.0)
+  var frac = show(k % 100)
+  if k % 100 < 10 {
+    frac = "0" + frac
+  }
+  return show(k / 100) + "." + frac
+}
+
+// p rays from the centre of a 600×600 picture, the first one straight up, then clockwise,
+// ray k at the angle 360°·k/p; colours go once round the colour wheel
+fn rays_svg(p: Int) -> Text
+  need p >= 1 and p <= 20000
+  ex contains(rays_svg(2), "<line x1=\"300\" y1=\"300\" x2=\"300.00\" y2=\"15.00\"")
+  ex contains(rays_svg(2), "x2=\"300.00\" y2=\"585.00\"")
+  ex contains(rays_svg(4), "x2=\"585.00\" y2=\"300.00\"")
+  ex len(split(rays_svg(7), "<line")) == 8
+  ex contains(rays_svg(3), "stroke-width=\"3\"")
+  ex contains(rays_svg(101), "stroke-width=\"1.5\"")
+  ex contains(rays_svg(1009), "stroke-width=\"0.6\"")
+{
+  let r = 285.0
+  var w = "0.6"
+  if p <= 60 {
+    w = "3"
+  } else if p <= 400 {
+    w = "1.5"
+  }
+  var parts: List[Text] = ["<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 600 600\" class=\"rays\">",
+    "<circle cx=\"300\" cy=\"300\" r=\"292\" fill=\"#0d1117\" stroke=\"#30363d\" stroke-width=\"2\"/>"]
+  for k in 0..p {
+    let a = 2.0 * math_pi * float(k) / float(p) - math_pi / 2.0
+    let x = 300.0 + r * math_cos(a)
+    let y = 300.0 + r * math_sin(a)
+    let hue = k * 360 / p
+    parts.push("<line x1=\"300\" y1=\"300\" x2=\"" + fix2(x) + "\" y2=\"" + fix2(y) + "\" stroke=\"hsl(" + show(hue) +
+      ",85%,62%)\" stroke-width=\"" + w + "\" stroke-linecap=\"round\"/>")
+  }
+  parts.push("<circle cx=\"300\" cy=\"300\" r=\"4\" fill=\"#ffffff\"/></svg>")
+  return join(parts, "")
+}
+
+// 360/p written out by long division, `digits` places after the point; "…" when it does not end there
+fn deg_text(p: Int, digits: Int) -> Text
+  need p >= 1 and p <= 900000000000000000 and digits >= 0
+  ex deg_text(2, 12) == "180"
+  ex deg_text(7, 12) == "51.428571428571…"
+  ex deg_text(16, 12) == "22.5"
+  ex deg_text(1000003, 6) == "0.000359…"
+{
+  let whole = 360 / p
+  var rest = 360 % p
+  if rest == 0 {
+    return show(whole)
+  }
+  var out = show(whole) + "."
+  var i = 0
+  while i < digits and rest != 0 {
+    out = out + show(rest * 10 / p)
+    rest = rest * 10 % p
+    i = i + 1
+  }
+  if rest != 0 {
+    out = out + "…"
+  }
+  return out
+}
+
+// 360/p as degrees, minutes, seconds (seconds to hundredths, rounded)
+fn dms_text(p: Int) -> Text
+  need p >= 1
+  ex dms_text(7) == "51° 25′ 42.86″"
+  ex dms_text(2) == "180° 0′ 0.00″"
+  ex dms_text(997) == "0° 21′ 39.90″"
+{
+  let t = (129600000 + p / 2) / p          // hundredths of an arc second
+  let sec = t % 6000
+  var frac = show(sec % 100)
+  if sec % 100 < 10 {
+    frac = "0" + frac
+  }
+  return show(t / 360000) + "° " + show(t / 6000 % 60) + "′ " + show(sec / 100) + "." + frac + "″"
+}
+
+fn rays_answer(raw: Text) -> WebAnswer
+  ex rays_answer("x") == jerr("Нужно целое число: 7, 97, 10^3+9, 2^13-1.")
+  ex rays_answer("12") == jerr("12 — не простое (2^2 × 3). Ближайшие простые: 11 и 13.")
+  ex rays_answer("1") == jerr("Нужно простое число: 2, 3, 5, 7, 11…")
+  ex contains(rays_answer("7").body, "\"p\":\"7\",\"lines\":[\"7 лучей, угол между соседними: 360° / 7 = 51.428571428571…°\",\"= 51° 25′ 42.86″\"],\"svg\":\"<svg")
+  ex contains(rays_answer("1000003").body, "\"svg\":\"\"")
+  ex contains(rays_answer("2^61-1").body, "= 0.000000000000…°")
+{
+  match parse_num(raw) {
+    none => { return jerr("Нужно целое число: 7, 97, 10^3+9, 2^13-1.") }
+    some(p) => {
+      if p < 2 {
+        return jerr("Нужно простое число: 2, 3, 5, 7, 11…")
+      }
+      if not is_prime(p) {
+        var near = ""
+        if p < top_prime {
+          near = " Ближайшие простые: " + group(or_else(prev_prime(p), 2)) + " и " + group(next_prime(p)) + "."
+        }
+        return jerr(group(p) + " — не простое (" + factor_text(factor(p)) + ")." + near)
+      }
+      var deg = "0.000000000000…"                // past 9·10^17 the long division would overflow; 360/p < 10^-12 there anyway
+      if p <= 900000000000000000 {
+        deg = deg_text(p, 12)
+      }
+      var lines = [group(p) + " лучей, угол между соседними: 360° / " + group(p) + " = " + deg + "°", "= " + dms_text(p)]
+      var svg = ""
+      if p <= ray_max {
+        svg = rays_svg(p)
+      } else {
+        lines.push("Больше " + group(ray_max) + " лучей не рисую: по краю круга всего ~1800 точек экрана, лучи слились бы в сплошной диск.")
+      }
+      return web_json(200, "{\"p\":" + jstr(show(p)) + ",\"lines\":" + jtexts(lines) + ",\"svg\":" + jstr(svg) + "}")
+    }
+  }
+}
+
+// ---------- jobs ----------
+
+fn empty_site(first_id: Int) -> Site
+  ex empty_site(5) == Site(jobs: [], next_id: 5)
+{
+  return Site(jobs: [], next_id: first_id)
+}
+
+fn find_job(s: Site, id: Int) -> Opt[Job]
+  ex find_job(empty_site(1), 1) == none
+  ex find_job(Site(jobs: [Job(id: 3, run: new_run(1, 9, 0), seen: 0)], next_id: 4), 3) == some(Job(id: 3, run: new_run(1, 9, 0), seen: 0))
+{
+  for j in s.jobs {
+    if j.id == id {
+      return some(j)
+    }
+  }
+  return none
+}
+
+fn put_job(s: Site, j: Job) -> Site
+  ex put_job(empty_site(1), Job(id: 1, run: new_run(1, 9, 0), seen: 0)) == Site(jobs: [Job(id: 1, run: new_run(1, 9, 0), seen: 0)], next_id: 1)
+  ex put_job(Site(jobs: [Job(id: 2, run: new_run(1, 9, 0), seen: 0), Job(id: 1, run: new_run(1, 9, 0), seen: 0)], next_id: 3), Job(id: 1, run: new_run(1, 9, 0), seen: 7)).jobs == [Job(id: 2, run: new_run(1, 9, 0), seen: 0), Job(id: 1, run: new_run(1, 9, 0), seen: 7)]
+  ex put_job(Site(jobs: [Job(id: 1, run: new_run(1, 9, 0), seen: 0)], next_id: 2), Job(id: 1, run: new_run(1, 9, 0), seen: 7)) == Site(jobs: [Job(id: 1, run: new_run(1, 9, 0), seen: 7)], next_id: 2)
+{
+  var out: List[Job] = []
+  var put = false
+  for old in s.jobs {
+    if old.id == j.id {
+      out.push(j)
+      put = true
+    } else {
+      out.push(old)
+    }
+  }
+  if not put {
+    out.push(j)
+  }
+  return s with { jobs: out }
+}
+
+fn running_count(s: Site) -> Int
+  ex running_count(empty_site(1)) == 0
+  ex running_count(Site(jobs: [Job(id: 1, run: new_run(1, 9, 0), seen: 0), Job(id: 2, run: new_run(1, 9, 0) with { running: false }, seen: 0)], next_id: 3)) == 1
+{
+  var n = 0
+  for j in s.jobs {
+    if j.run.running {
+      n = n + 1
+    }
+  }
+  return n
+}
+
+// the next running job after position `turn` (round robin); none when nothing runs
+fn pick(s: Site, turn: Int) -> Opt[Int]
+  need turn >= 0
+  ex pick(empty_site(1), 0) == none
+  ex pick(Site(jobs: [Job(id: 1, run: new_run(1, 9, 0), seen: 0), Job(id: 2, run: new_run(1, 9, 0), seen: 0)], next_id: 3), 0) == some(1)
+  ex pick(Site(jobs: [Job(id: 1, run: new_run(1, 9, 0), seen: 0), Job(id: 2, run: new_run(1, 9, 0), seen: 0)], next_id: 3), 1) == some(0)
+  ex pick(Site(jobs: [Job(id: 1, run: new_run(1, 9, 0), seen: 0), Job(id: 2, run: new_run(1, 9, 0) with { running: false }, seen: 0)], next_id: 3), 0) == some(0)
+{
+  let n = len(s.jobs)
+  for k in 1..n + 1 {
+    let i = (turn + k) % n
+    if s.jobs[i].run.running {
+      return some(i)
+    }
+  }
+  return none
+}
+
+// a running job nobody watches for a minute stops; a stopped one is forgotten after an hour
+fn tidy(s: Site, now: Int) -> Site
+  ex tidy(Site(jobs: [Job(id: 1, run: new_run(1, 9, 0), seen: 0)], next_id: 2), 70000) == Site(jobs: [Job(id: 1, run: new_run(1, 9, 0) with { running: false, stopped: true }, seen: 0)], next_id: 2)
+  ex tidy(Site(jobs: [Job(id: 1, run: new_run(1, 9, 0), seen: 0)], next_id: 2), 50000) == Site(jobs: [Job(id: 1, run: new_run(1, 9, 0), seen: 0)], next_id: 2)
+  ex tidy(Site(jobs: [Job(id: 1, run: new_run(1, 9, 0) with { running: false }, seen: 0)], next_id: 2), 3600001) == Site(jobs: [], next_id: 2)
+  ex tidy(Site(jobs: [Job(id: 1, run: new_run(1, 9, 0) with { running: false }, seen: 0)], next_id: 2), 3599999) == Site(jobs: [Job(id: 1, run: new_run(1, 9, 0) with { running: false }, seen: 0)], next_id: 2)
+{
+  var out: List[Job] = []
+  for j in s.jobs {
+    if j.run.running {
+      if now - j.seen > idle_ms {
+        out.push(j with { run: j.run with { running: false, stopped: true } })
+      } else {
+        out.push(j)
+      }
+    } else if now - j.seen <= forget_ms {
+      out.push(j)
+    }
+  }
+  return s with { jobs: out }
+}
+
+// files of the jobs that `tidy` is about to forget
+fn stale_files(s: Site, now: Int) -> List[Text]
+  ex stale_files(Site(jobs: [Job(id: 1, run: new_run(1, 9, 0) with { running: false, file: "jobs/1.txt" }, seen: 0)], next_id: 2), 3600001) == ["jobs/1.txt"]
+  ex stale_files(Site(jobs: [Job(id: 1, run: new_run(1, 9, 0) with { running: false, file: "jobs/1.txt" }, seen: 0)], next_id: 2), 10) == []
+  ex stale_files(Site(jobs: [Job(id: 1, run: new_run(1, 9, 0) with { running: false }, seen: 0)], next_id: 2), 3600001) == []
+{
+  var out: List[Text] = []
+  for j in s.jobs {
+    if not j.run.running and now - j.seen > forget_ms and j.run.file != "" {
+      out.push(j.run.file)
+    }
+  }
+  return out
+}
+
+fn state_line(r: Run) -> Text
+  ex state_line(new_run(1, 10, 0) with { at: 11, ms: 1500, running: false }) == "Готово: от 1 до 10 за 1.5 с."
+  ex state_line(new_run(1, 10, 0) with { at: 5, ms: 200 }) == "Считаю… 4 из 10 чисел, 200 мс"
+  ex state_line(new_run(1, 10, 0) with { at: 5, ms: 200, running: false, stopped: true }) == "Остановлено на 5 (от 1), 200 мс."
+{
+  let ms = max(r.ms, 0)
+  if r.running {
+    return "Считаю… " + group(r.at - r.lo) + " из " + group(r.hi + 1 - r.lo) + " чисел, " + dur(ms)
+  }
+  if r.stopped {
+    return "Остановлено на " + group(r.at) + " (от " + group(r.lo) + "), " + dur(ms) + "."
+  }
+  return "Готово: от " + group(r.lo) + " до " + group(r.hi) + " за " + dur(ms) + "."
+}
+
+fn job_json(j: Job) -> Text
+  ex contains(job_json(Job(id: 7, run: new_run(1, 10, 0) with { at: 11, count: 4, first: [2, 3, 5, 7], last: [2, 3, 5, 7], ms: 3, running: false }, seen: 0)), "\"id\":7,\"running\":false,\"state\":\"Готово: от 1 до 10 за 3 мс.\",\"done\":10,\"total\":10,\"count\":\"4\"")
+  ex contains(job_json(Job(id: 7, run: new_run(1, 10, 0) with { gap: 4, gap_at: 7, twins: 2 }, seen: 0)), "\"twins\":\"2\",\"gap\":\"4: от 7 до 11\"")
+  ex contains(job_json(Job(id: 7, run: new_run(1, 10, 0), seen: 0)), "\"gap\":\"—\"")
+  ex contains(job_json(Job(id: 7, run: new_run(1, 10, 0) with { at: 11, ms: 1000, running: false, file: "f" }, seen: 0)), "\"speed\":\"10 чисел в секунду\",\"list\":true")
+{
+  let r = j.run
+  var gap = "—"
+  if r.gap > 0 {
+    gap = group(r.gap) + ": от " + group(r.gap_at) + " до " + group(r.gap_at + r.gap)
+  }
+  var speed = "—"
+  if r.ms > 0 and r.at > r.lo {
+    speed = group((r.at - r.lo) * 1000 / r.ms) + " чисел в секунду"
+  }
+  let list = r.file != "" and not r.running
+  return "{\"id\":" + show(j.id) + ",\"running\":" + show(r.running) + ",\"state\":" + jstr(state_line(r)) +
+    ",\"done\":" + show(r.at - r.lo) + ",\"total\":" + show(r.hi + 1 - r.lo) +
+    ",\"count\":" + jstr(group(r.count)) + ",\"twins\":" + jstr(group(r.twins)) + ",\"gap\":" + jstr(gap) +
+    ",\"speed\":" + jstr(speed) + ",\"list\":" + show(list) +
+    ",\"first\":" + jints(r.first) + ",\"last\":" + jints(r.last) + ",\"keep_first\":" + show(keep_first) + "}"
+}
+
+fn job_id(r: WebReq) -> Int
+  ex job_id(web_req_get("/api/job?id=12")) == 12
+  ex job_id(web_req_get("/api/job?id=x")) == -1
+  ex job_id(web_req_get("/api/job")) == -1
+{
+  return or_else(parse_int(or_else(web_param(r, "id"), "")), -1)
+}
+
+fn start_job(s: Site, r: WebReq, now: Int) -> Step
+  ex start_job(empty_site(5), web_req_get("/api/start?from=1&to=100"), 9) == Step(ans: web_json(200, "{\"id\":5}"), site: Site(jobs: [Job(id: 5, run: new_run(1, 100, 9), seen: 9)], next_id: 6))
+  ex start_job(empty_site(5), web_req_get("/api/start?from=1&to=100&save=1"), 9).site.jobs[0].run.file == "jobs/5.txt"
+  ex start_job(empty_site(5), web_req_get("/api/start?from=1&to=10^9&save=1"), 9).ans == jerr("Список для скачивания — только для диапазона до 100 000 000 чисел. Сними галочку или сузь диапазон.")
+  ex start_job(empty_site(5), web_req_get("/api/start?from=9&to=1"), 9).ans == jerr("«От» больше, чем «до».")
+  ex start_job(Site(jobs: [Job(id: 1, run: new_run(1, 9, 0), seen: 0), Job(id: 2, run: new_run(1, 9, 0), seen: 0), Job(id: 3, run: new_run(1, 9, 0), seen: 0), Job(id: 4, run: new_run(1, 9, 0), seen: 0)], next_id: 5), web_req_get("/api/start?from=1&to=100"), 9).ans == jerr("Сейчас считаются 4 задания сразу — подожди, пока какое-нибудь закончится.")
+{
+  if running_count(s) >= max_running {
+    return Step(ans: jerr("Сейчас считаются " + show(max_running) + " задания сразу — подожди, пока какое-нибудь закончится."), site: s)
+  }
+  let m = go(start() with { from: or_else(web_param(r, "from"), ""), to: or_else(web_param(r, "to"), "") }, now)
+  match m.run {
+    none => { return Step(ans: jerr(m.msg), site: s) }
+    some(run) => {
+      var file = ""
+      if or_else(web_param(r, "save"), "") == "1" {
+        if run.hi - run.lo + 1 > save_span {
+          return Step(ans: jerr("Список для скачивания — только для диапазона до " + group(save_span) + " чисел. Сними галочку или сузь диапазон."), site: s)
+        }
+        file = jobs_dir + "/" + show(s.next_id) + ".txt"
+      }
+      let j = Job(id: s.next_id, run: run with { file: file }, seen: now)
+      return Step(ans: web_json(200, "{\"id\":" + show(j.id) + "}"), site: put_job(s, j) with { next_id: s.next_id + 1 })
+    }
+  }
+}
+
+fn check_answer(r: WebReq) -> WebAnswer
+  ex check_answer(web_req_get("/api/check?n=97")) == web_json(200, "{\"n\":\"97\",\"prime\":true,\"lines\":[\"97 — ПРОСТОЕ.\",\"Соседние простые: 89 и 101.\"]}")
+  ex check_answer(web_req_get("/api/check?n=ab")) == jerr("Нужно целое число от 0 до 9 223 372 036 854 775 807 (2^63 − 1). Можно 10^12+39, 2^61-1.")
+{
+  let m = ask(start() with { num: or_else(web_param(r, "n"), "") })
+  match parse_num(m.num) {
+    none => { return jerr(m.answer[0]) }
+    some(n) => { return web_json(200, "{\"n\":" + jstr(show(n)) + ",\"prime\":" + show(is_prime(n)) + ",\"lines\":" + jtexts(m.answer) + "}") }
+  }
+}
+
+// the whole site except the download (that one reads a file: see `list_answer` and main)
+fn handle(r: WebReq, s: Site, now: Int, page: Text) -> Step
+  ex handle(web_req_get("/"), empty_site(1), 0, "P") == Step(ans: web_html(200, "P"), site: empty_site(1))
+  ex handle(web_req_get("/nope"), empty_site(1), 0, "P") == Step(ans: web_text(404, "нет такой страницы"), site: empty_site(1))
+  ex handle(web_req_get("/api/check?n=97"), empty_site(1), 0, "P") == Step(ans: check_answer(web_req_get("/api/check?n=97")), site: empty_site(1))
+  ex handle(web_req_get("/api/rays?p=7"), empty_site(1), 0, "P") == Step(ans: rays_answer("7"), site: empty_site(1))
+  ex handle(web_req_get("/api/start?from=1&to=100"), empty_site(5), 9, "P") == start_job(empty_site(5), web_req_get("/api/start?from=1&to=100"), 9)
+  ex handle(web_req_get("/api/job?id=3"), empty_site(5), 9, "P") == Step(ans: jerr("Такого задания нет (прошёл час или сервер перезапускали)."), site: empty_site(5))
+  ex handle(web_req_get("/api/job?id=3"), Site(jobs: [Job(id: 3, run: new_run(1, 9, 0), seen: 0)], next_id: 4), 9, "P") == Step(ans: web_json(200, job_json(Job(id: 3, run: new_run(1, 9, 0), seen: 9))), site: Site(jobs: [Job(id: 3, run: new_run(1, 9, 0), seen: 9)], next_id: 4))
+  ex handle(web_req_get("/api/stop?id=3"), Site(jobs: [Job(id: 3, run: new_run(1, 9, 0), seen: 0)], next_id: 4), 9, "P").site == Site(jobs: [Job(id: 3, run: new_run(1, 9, 0) with { running: false, stopped: true }, seen: 9)], next_id: 4)
+  ex handle(web_req_get("/api/stop?id=8"), empty_site(5), 9, "P").ans == jerr("Такого задания нет (прошёл час или сервер перезапускали).")
+{
+  let same = Step(ans: web_text(404, "нет такой страницы"), site: s)
+  let gone = "Такого задания нет (прошёл час или сервер перезапускали)."
+  match r.path {
+    "/" => { return Step(ans: web_html(200, page), site: s) }
+    "/api/check" => { return same with { ans: check_answer(r) } }
+    "/api/rays" => { return same with { ans: rays_answer(or_else(web_param(r, "p"), "")) } }
+    "/api/start" => { return start_job(s, r, now) }
+    "/api/job", "/api/stop" => {
+      match find_job(s, job_id(r)) {
+        none => { return same with { ans: jerr(gone) } }
+        some(j) => {
+          var j2 = j with { seen: now }
+          if r.path == "/api/stop" {
+            j2 = j2 with { run: j.run with { running: false, stopped: j.run.running } }
+          }
+          return Step(ans: web_json(200, job_json(j2)), site: put_job(s, j2))
+        }
+      }
+    }
+    else => { return same }
+  }
+}
+
+fn list_answer(j: Opt[Job], body: Opt[Text]) -> WebAnswer
+  ex list_answer(none, none) == web_text(404, "такого списка нет")
+  ex list_answer(some(Job(id: 1, run: new_run(1, 9, 0) with { running: false, file: "jobs/1.txt" }, seen: 0)), some("2\n")) == WebAnswer(status: 200, headers: ["Content-Type: text/plain; charset=utf-8", "Content-Disposition: attachment; filename=\"primes_1-9.txt\""], body: "2\n")
+  ex list_answer(some(Job(id: 1, run: new_run(1, 9, 0) with { running: false, file: "jobs/1.txt" }, seen: 0)), none) == web_text(404, "такого списка нет")
+{
+  match j {
+    none => { return web_text(404, "такого списка нет") }
+    some(job) => {
+      match body {
+        none => { return web_text(404, "такого списка нет") }
+        some(b) => {
+          return WebAnswer(status: 200, headers: ["Content-Type: text/plain; charset=utf-8",
+            "Content-Disposition: attachment; filename=\"primes_" + show(job.run.lo) + "-" + show(job.run.hi) + ".txt\""], body: b)
+        }
+      }
+    }
+  }
+}
+
+// ---------- the shell ----------
+
+fn main() uses web, io, clock, fs_read, fs_write, files_delete {
+  let page = or_else(read_file(page_name), "<p>нет файла " + page_name + " рядом с программой</p>")
+  let _made = files_mkdir(jobs_dir)
+  match files_list(jobs_dir) {
+    some(names) => {
+      for n0 in names {
+        let _del = files_delete(jobs_dir + "/" + n0)
+      }
+    }
+    none => { }
+  }
+  match web_listen(site_port, true) {
+    none => { trap("port 8923 is taken") }
+    some(_p) => { }
+  }
+  print("Primer-web: http://<этот компьютер>:" + show(site_port) + "/")
+  let ps = small_primes(isqrt(range_max))
+  var s = empty_site(now_ms())
+  var turn = 0
+  while true {
+    var wait = 1000
+    if running_count(s) > 0 {
+      wait = 0
+    }
+    match web_next(wait) {
+      some(r) => {
+        if r.path == "/api/list" {
+          let j = find_job(s, job_id(r))
+          var body: Opt[Text] = none
+          match j {
+            some(job) => {
+              if job.run.file != "" and not job.run.running {
+                body = read_file(job.run.file)
+              }
+            }
+            none => { }
+          }
+          let _sent = web_answer(r, list_answer(j, body))
+        } else {
+          let st = handle(r, s, now_ms(), page)
+          s = st.site
+          let _sent2 = web_answer(r, st.ans)
+        }
+      }
+      none => { }
+    }
+    let now = now_ms()
+    for f in stale_files(s, now) {
+      let _gone = files_delete(f)
+    }
+    s = tidy(s, now)
+    match pick(s, turn) {
+      some(i) => {
+        turn = i
+        let j = s.jobs[i]
+        let upto = piece_end(j.run)
+        let found = sieve_seg(j.run.at, upto, ps)
+        var run = j.run
+        if run.file != "" {
+          if not files_append(run.file, lines_of(found)) {
+            run = run with { file: "" }
+          }
+        }
+        s = put_job(s, j with { run: absorb(run, found, upto, now_ms()) })
+      }
+      none => { }
+    }
+  }
+}

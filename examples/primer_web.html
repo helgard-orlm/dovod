@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Primer — простые числа</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --line:#dde1e6; --ink:#1c2128; --muted:#5b6570; --acc:#2f6fdb; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 18px 14px 40px; }
+  h1 { font-size: 22px; margin: 4px 0 14px; }
+  fieldset { background:var(--card); border:1px solid var(--line); border-radius:10px; margin:0 0 14px; padding:12px 14px 14px; }
+  legend { color:var(--muted); font-size:14px; padding:0 6px; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:6px 0; }
+  input[type=text] { flex:1 1 180px; min-width:120px; padding:8px 10px; font-size:16px; border:1px solid var(--line); border-radius:7px; }
+  button { padding:7px 14px; font-size:15px; border:1px solid var(--line); background:#fff; border-radius:7px; cursor:pointer; }
+  button:hover { border-color:var(--acc); }
+  button.main { border-color:var(--acc); color:var(--acc); font-weight:600; }
+  .muted { color:var(--muted); font-size:14px; }
+  .err { color:#b42318; }
+  progress { width:100%; height:10px; accent-color: var(--acc); }
+  table { border-collapse:collapse; width:100%; margin:8px 0; }
+  td { border-top:1px solid var(--line); padding:6px 8px; }
+  td:first-child { color:var(--muted); width:45%; }
+  .nums { line-height:1.9; word-spacing:2px; }
+  .nums span { cursor:pointer; border-radius:4px; padding:0 2px; }
+  .nums span:hover { background:#e6efff; color:var(--acc); }
+  .pic { display:flex; justify-content:center; }
+  .pic svg { width:min(600px, 100%); height:auto; }
+  .lines p { margin:4px 0; }
+</style>
+</head>
+<body>
+<main>
+<h1>Primer — простые числа <span class="muted">(считает сервер Parrot)</span></h1>
+
+<fieldset>
+  <legend>Все простые в диапазоне (до 10^14)</legend>
+  <div class="row">от <input type="text" id="from" value="1"> до <input type="text" id="to" value="1000"></div>
+  <div class="row" id="ctl">
+    <button class="main" id="go">Найти все простые</button>
+    <label><input type="checkbox" id="save"> список для скачивания (диапазон до 10^8)</label>
+  </div>
+  <div class="row" id="presets"><span class="muted">быстро:</span>
+    <button data-f="1" data-t="1000">до 1000</button>
+    <button data-f="1" data-t="1000000">до миллиона</button>
+    <button data-f="1" data-t="10^9">до миллиарда</button>
+    <button data-f="10^12" data-t="10^12+1000">после 10^12</button>
+  </div>
+  <div id="rmsg" class="err"></div>
+  <div id="result" hidden>
+    <p id="state"></p>
+    <progress id="prog" value="0" max="1"></progress>
+    <table>
+      <tr><td>Простых найдено</td><td id="count"></td></tr>
+      <tr><td>Пар-близнецов (p и p+2)</td><td id="twins"></td></tr>
+      <tr><td>Самый большой промежуток</td><td id="gap"></td></tr>
+      <tr><td>Скорость</td><td id="speed"></td></tr>
+    </table>
+    <p id="dl" hidden><a id="dlink" href="#">⬇ скачать список (по одному числу в строке)</a></p>
+    <p class="muted">Нажми на любое простое — нарисую его лучами.</p>
+    <div id="firstbox"><b id="firsttitle"></b><div class="nums" id="first"></div></div>
+    <div id="lastbox" hidden><b>Последние 20</b><div class="nums" id="last"></div></div>
+  </div>
+</fieldset>
+
+<fieldset>
+  <legend>Одно число (до 2^63 − 1): простое? на что делится? соседи?</legend>
+  <div class="row"><input type="text" id="num" value="2^61-1"><button class="main" id="check">Проверить</button><span id="drawbtn"></span></div>
+  <div class="lines" id="answer"></div>
+</fieldset>
+
+<fieldset id="raysbox">
+  <legend>Простое число лучами: p лучей из центра, между любыми соседними — один и тот же угол 360°/p</legend>
+  <div class="row"><input type="text" id="p" value="7"><button class="main" id="draw">Нарисовать</button></div>
+  <div class="row" id="rpresets"><span class="muted">например:</span></div>
+  <div class="lines" id="rlines"></div>
+  <div class="pic" id="pic"></div>
+</fieldset>
+
+<p class="muted">Числа можно писать так: 1000000, 1 000 000, 1e9, 10^12+39, 2^61-1.</p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const nb = s => String(s).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+async function api(path, params) {
+  const q = new URLSearchParams(params || {}).toString();
+  const r = await fetch(path + (q ? '?' + q : ''));
+  return r.json();
+}
+function numsInto(el, list) {
+  el.innerHTML = '';
+  list.forEach((n, i) => {
+    const s = document.createElement('span'); s.textContent = nb(n); s.dataset.n = n;
+    el.appendChild(s); if (i < list.length - 1) el.appendChild(document.createTextNode(', '));
+  });
+}
+document.addEventListener('click', e => {
+  const n = e.target.dataset && e.target.dataset.n;
+  if (n) { $('p').value = n; draw(true); }
+});
+
+// ---- range ----
+let job = null, timer = null;
+function setRunning(on) {
+  $('go').textContent = on ? 'Стоп' : 'Найти все простые';
+  $('go').classList.toggle('main', !on);
+  $('presets').hidden = on;
+}
+function show(j) {
+  $('result').hidden = false;
+  $('state').textContent = j.state;
+  $('prog').max = Math.max(j.total, 1); $('prog').value = j.done;
+  $('count').textContent = j.count; $('twins').textContent = j.twins;
+  $('gap').textContent = j.gap; $('speed').textContent = j.speed;
+  const many = j.first.length >= j.keep_first;
+  $('firsttitle').textContent = many ? 'Первые ' + j.keep_first : 'Простые';
+  numsInto($('first'), j.first);
+  $('lastbox').hidden = !many;
+  if (many) numsInto($('last'), j.last);
+  $('dl').hidden = !j.list;
+  $('dlink').href = '/api/list?id=' + j.id;
+  setRunning(j.running);
+}
+async function poll() {
+  if (job === null) return;
+  const j = await api('/api/job', {id: job});
+  if (j.error) { $('rmsg').textContent = j.error; job = null; localStorage.removeItem('primer_job'); setRunning(false); return; }
+  show(j);
+  if (j.running) timer = setTimeout(poll, 300);
+}
+$('go').onclick = async () => {
+  $('rmsg').textContent = '';
+  if ($('go').textContent === 'Стоп') {
+    clearTimeout(timer); const j = await api('/api/stop', {id: job}); if (!j.error) show(j); return;
+  }
+  const r = await api('/api/start', {from: $('from').value, to: $('to').value, save: $('save').checked ? '1' : '0'});
+  if (r.error) { $('rmsg').textContent = r.error; return; }
+  job = r.id; localStorage.setItem('primer_job', job);
+  clearTimeout(timer); poll();
+};
+document.querySelectorAll('#presets button').forEach(b => b.onclick = () => { $('from').value = b.dataset.f; $('to').value = b.dataset.t; $('go').click(); });
+
+// ---- one number ----
+$('check').onclick = async () => {
+  const r = await api('/api/check', {n: $('num').value});
+  $('drawbtn').innerHTML = '';
+  if (r.error) { $('answer').innerHTML = '<p class="err"></p>'; $('answer').firstChild.textContent = r.error; return; }
+  $('answer').innerHTML = '';
+  r.lines.forEach(t => { const p = document.createElement('p'); p.textContent = t; $('answer').appendChild(p); });
+  if (r.prime) {
+    const b = document.createElement('button'); b.textContent = 'Нарисовать лучами';
+    b.onclick = () => { $('p').value = r.n; draw(true); }; $('drawbtn').appendChild(b);
+  }
+};
+$('num').onkeydown = e => { if (e.key === 'Enter') $('check').click(); };
+
+// ---- rays ----
+[2, 3, 5, 7, 11, 13, 17, 31, 61, 97, 257, 997, 7919].forEach(p => {
+  const b = document.createElement('button'); b.textContent = nb(p); b.onclick = () => { $('p').value = p; draw(false); };
+  $('rpresets').appendChild(b);
+});
+async function draw(scroll) {
+  const r = await api('/api/rays', {p: $('p').value});
+  $('rlines').innerHTML = ''; $('pic').innerHTML = '';
+  const lines = r.error ? [r.error] : r.lines;
+  lines.forEach(t => { const p = document.createElement('p'); p.textContent = t; if (r.error) p.className = 'err'; $('rlines').appendChild(p); });
+  if (!r.error && r.svg) $('pic').innerHTML = r.svg;
+  if (scroll) $('raysbox').scrollIntoView({behavior: 'smooth'});
+}
+$('draw').onclick = () => draw(false);
+$('p').onkeydown = e => { if (e.key === 'Enter') draw(false); };
+
+// a job started before a reload is picked up again
+const old = localStorage.getItem('primer_job');
+if (old) { job = old; poll(); }
+draw(false);
+</script>
+</body>
+</html>
