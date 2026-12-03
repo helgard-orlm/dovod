@@ -41,13 +41,19 @@
   #atable td { white-space:nowrap; }
   #atable tr:hover td { background:#eef4ff; }
   #atable tr.on td { background:#fff4c2; }
+  #ftable td:first-child { width:auto; color:var(--ink); }
+  #ftable td { white-space:nowrap; }
+  #ftable td:last-child { white-space:normal; }
+  #ftable th { text-align:left; font-weight:600; font-size:14px; color:var(--muted); padding:6px 8px; }
+  #ftable tr.sub td { color:var(--muted); font-size:14px; border-top:none; padding-top:0; }
+  .sw { display:inline-block; width:14px; height:14px; border-radius:3px; vertical-align:-2px; margin-right:6px; }
   #atable th { text-align:left; font-weight:600; font-size:14px; color:var(--muted); padding:6px 8px; position:sticky; top:0; background:var(--card); }
 </style>
 </head>
 <body>
 <main>
 <h1>Primer — простые числа <span class="muted">(считает сервер Parrot)</span></h1>
-<div class="tabs"><button id="t1" class="on">Простые и лучи</button><button id="t2">Углы между точками</button></div>
+<div class="tabs"><button id="t1" class="on">Простые и лучи</button><button id="t2">Углы между точками</button><button id="t3">Множители через углы</button></div>
 <section id="tab1">
 
 <fieldset>
@@ -114,6 +120,20 @@
       </div>
       <table id="atable"></table>
     </div>
+  </div>
+</fieldset>
+</section>
+
+<section id="tab3" hidden>
+<fieldset>
+  <legend>Множители через углы: какие углы простых чисел есть среди углов n точек</legend>
+  <div class="row">число <input type="text" id="fn" value="30"> простые для сравнения до <input type="text" id="fup" value="1000" style="flex:0 1 140px"><button class="main" id="fgo">Найти множители</button></div>
+  <div class="row" id="fpresets"><span class="muted">например:</span></div>
+  <p class="muted">У простого p угол между соседними лучами 360°/p. Среди углов n точек (360°·k/n) он может стоять только на месте k = n/p — и стоит там ровно тогда, когда n делится на p. Сравниваются дроби точно, не десятичные знаки. Если у числа есть множители больше списка простых, они остаются «остатком»: его разбираю другим способом. На круге — многоугольник каждого найденного простого (у 2 — диаметр).</p>
+  <div class="lines" id="flines"></div>
+  <div class="split">
+    <div class="pic" id="fpic"></div>
+    <div class="tbl"><table id="ftable"></table></div>
   </div>
 </fieldset>
 </section>
@@ -213,9 +233,8 @@ $('p').onkeydown = e => { if (e.key === 'Enter') draw(false); };
 
 // ---- tabs ----
 function tab(n) {
-  $('tab1').hidden = n !== 1; $('tab2').hidden = n !== 2;
-  $('t1').classList.toggle('on', n === 1); $('t2').classList.toggle('on', n === 2);
-  location.hash = n === 2 ? 'angles' : '';
+  [1, 2, 3].forEach(i => { $('tab' + i).hidden = n !== i; $('t' + i).classList.toggle('on', n === i); });
+  location.hash = n === 2 ? 'angles' : n === 3 ? 'factors' : '';
 }
 $('t1').onclick = () => tab(1);
 
@@ -272,6 +291,37 @@ $('ago').onclick = () => angles('1', '');
 $('an').onkeydown = e => { if (e.key === 'Enter') angles('1', ''); };
 $('t2').onclick = () => { tab(2); if (!$('atable').rows.length) angles('1', ''); };
 if (location.hash === '#angles') { tab(2); angles('1', ''); }
+
+// ---- tab 3: factors by angles ----
+[30, 12, 60, 91, 97, 210, 360, 1001, 2310, 9797, 2018, '2^61-1', '9223372036854775807', '1000000016000000063'].forEach(n => {
+  const b = document.createElement('button'); b.textContent = n; b.onclick = () => { $('fn').value = n; factors(); };
+  $('fpresets').appendChild(b);
+});
+async function factors() {
+  const r = await api('/api/factors', {n: $('fn').value, upto: $('fup').value});
+  $('flines').innerHTML = ''; $('fpic').innerHTML = ''; $('ftable').innerHTML = '';
+  if (r.error) { $('flines').innerHTML = '<p class="err"></p>'; $('flines').firstChild.textContent = r.error; return; }
+  r.lines.forEach((t, i) => { const p = document.createElement('p'); p.textContent = t; if (i === 0) p.style.fontWeight = '600'; $('flines').appendChild(p); });
+  $('fpic').innerHTML = r.svg;
+  const t = $('ftable');
+  t.innerHTML = '<tr><th>простое</th><th>угол 360°/p</th><th>место: k = n/p</th><th>как найдено</th></tr>';
+  r.rows.forEach(w => {
+    const tr = t.insertRow();
+    const c = tr.insertCell(); const sw = document.createElement('span'); sw.className = 'sw';
+    sw.style.background = w.drawn ? w.colour : 'transparent'; sw.style.border = '1px solid ' + w.colour;
+    c.appendChild(sw); c.appendChild(document.createTextNode(w.p + (w.e !== '1' ? '  (входит ' + w.e + ' раза)' : '')));
+    [w.powers[0].deg + '°', w.powers[0].k, w.how].forEach(v => { tr.insertCell().textContent = v; });
+    w.powers.slice(1).forEach(q => {
+      const sr = t.insertRow(); sr.className = 'sub';
+      [q.pe + ' = ' + w.p + '^' + (w.powers.indexOf(q) + 1), q.deg + '°', q.k, 'тоже в списке'].forEach(v => { sr.insertCell().textContent = v; });
+    });
+  });
+}
+$('fgo').onclick = factors;
+$('fn').onkeydown = e => { if (e.key === 'Enter') factors(); };
+$('fup').onkeydown = e => { if (e.key === 'Enter') factors(); };
+$('t3').onclick = () => { tab(3); if (!$('ftable').rows.length) factors(); };
+if (location.hash === '#factors') { tab(3); factors(); }
 
 // a job started before a reload is picked up again
 const old = localStorage.getItem('primer_job');

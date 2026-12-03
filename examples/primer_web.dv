@@ -442,6 +442,244 @@ fn angles_answer(raw_n: Text, raw_k: Text, raw_from: Text) -> WebAnswer
   }
 }
 
+// ---------- tab 3: prime factors by angles ----------
+// The angle of a prime p is 360°/p; the angles of n points are 360°·k/n, k = 1…n/2.
+// They are equal exactly when k·p = n, so the angle of p can only stand at k = n/p (rounded down),
+// and it stands there exactly when p divides n. Compared as fractions, never as decimals:
+// for a big n the angle at k = ⌊n/p⌋ differs from 360°/p only after 12+ decimals.
+
+record Hit { p: Int, e: Int, how: Text }
+
+const cmp_default: Int = 1000
+const cmp_max: Int = 1000000
+const poly_max: Int = 360                   // a polygon with more corners looks like the circle itself
+
+// does the angle of the prime p stand in the list of n (at k = ⌊n/p⌋)?
+fn angle_meets(n: Int, p: Int) -> Bool
+  need n >= 2 and p >= 2
+  ex angle_meets(30, 5)
+  ex not angle_meets(30, 7)
+  ex not angle_meets(9223372036854775807, 2)
+  ex angle_meets(9223372036854775807, 649657)
+{
+  let k = n / p
+  return k >= 1 and k * p == n
+}
+
+// the primes up to `limit` whose angle is in the list of n, each with how many times it divides n
+fn angle_hits(n: Int, limit: Int) -> List[Hit]
+  need n >= 2 and limit >= 2 and limit <= 1000000
+  ex angle_hits(30, 1000) == [Hit(p: 2, e: 1, how: "углы"), Hit(p: 3, e: 1, how: "углы"), Hit(p: 5, e: 1, how: "углы")]
+  ex angle_hits(12, 1000) == [Hit(p: 2, e: 2, how: "углы"), Hit(p: 3, e: 1, how: "углы")]
+  ex angle_hits(360, 1000) == [Hit(p: 2, e: 3, how: "углы"), Hit(p: 3, e: 2, how: "углы"), Hit(p: 5, e: 1, how: "углы")]
+  ex angle_hits(2018, 1000) == [Hit(p: 2, e: 1, how: "углы")]
+  ex angle_hits(97, 1000) == [Hit(p: 97, e: 1, how: "углы")]
+  ex angle_hits(97, 50) == []
+{
+  let ps = small_primes(limit)
+  var out: List[Hit] = []
+  var i = 0
+  while i < len(ps) and ps[i] <= n {
+    let p = ps[i]
+    if angle_meets(n, p) {
+      var e = 0
+      var m = n
+      while m >= 2 and angle_meets(m, p) {  // the angle of p², p³… is in the list too: 360°/p^e at k = n/p^e
+        m = m / p
+        e = e + 1
+      }
+      out.push(Hit(p: p, e: e, how: "углы"))
+    }
+    i = i + 1
+  }
+  return out
+}
+
+// what is left of n after taking out every prime the angles found
+fn hits_rest(n: Int, hs: List[Hit]) -> Int
+  ex hits_rest(30, angle_hits(30, 1000)) == 1
+  ex hits_rest(2018, angle_hits(2018, 1000)) == 1009
+  ex hits_rest(97, []) == 97
+{
+  var m = n
+  for h in hs {
+    for _j in 0..h.e {
+      m = m / h.p
+    }
+  }
+  return m
+}
+
+// the rest is split by the other method (Pollard's rho); grouped like the hits
+fn rest_hits(rest: Int) -> List[Hit]
+  ex rest_hits(1) == []
+  ex rest_hits(1009) == [Hit(p: 1009, e: 1, how: "остаток — простое")]
+  ex rest_hits(1018081) == [Hit(p: 1009, e: 2, how: "остаток, ρ Полларда")]
+  ex rest_hits(1000000016000000063) == [Hit(p: 1000000007, e: 1, how: "остаток, ρ Полларда"), Hit(p: 1000000009, e: 1, how: "остаток, ρ Полларда")]
+{
+  if rest < 2 {
+    return []
+  }
+  var how = "остаток, ρ Полларда"
+  if is_prime(rest) {
+    how = "остаток — простое"
+  }
+  let fs = factor(rest)
+  var out: List[Hit] = []
+  var i = 0
+  while i < len(fs) {
+    var j = i
+    while j < len(fs) and fs[j] == fs[i] {
+      j = j + 1
+    }
+    out.push(Hit(p: fs[i], e: j - i, how: how))
+    i = j
+  }
+  return out
+}
+
+fn hit_colour(i: Int) -> Text
+  need i >= 0
+  ex hit_colour(0) == "#ff7b72"
+  ex hit_colour(8) == "#ff7b72"
+{
+  let cs = ["#ff7b72", "#ffd33d", "#3fb950", "#58a6ff", "#d2a8ff", "#ffa657", "#39c5cf", "#f778ba"]
+  return cs[i % len(cs)]
+}
+
+// the circle with n points; for every prime factor p the regular p-gon through the points 0, n/p, 2n/p…
+// (2 is a diameter); polygons of more than poly_max corners are not drawn
+fn factors_svg(n: Int, ps: List[Int]) -> Text
+  need n >= 2
+  ex len(split(factors_svg(30, [2, 3, 5]), "<circle")) == 30 + 3
+  ex len(split(factors_svg(30, [2, 3, 5]), "<polygon")) == 3
+  ex contains(factors_svg(30, [2, 3, 5]), "<line x1=\"300.00\" y1=\"15.00\" x2=\"300.00\" y2=\"585.00\" stroke=\"#ff7b72\"")
+  ex contains(factors_svg(30, [2, 3, 5]), "stroke=\"#3fb950\"")
+  ex len(split(factors_svg(1000000, [2, 5]), "<circle")) == 3
+  ex factors_svg(2000006, [2, 1000003]) == "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 600 600\" class=\"rays\"><circle cx=\"300\" cy=\"300\" r=\"292\" fill=\"#0d1117\" stroke=\"#30363d\" stroke-width=\"2\"/><line x1=\"300.00\" y1=\"15.00\" x2=\"300.00\" y2=\"585.00\" stroke=\"#ff7b72\" stroke-width=\"3\"/><circle cx=\"300\" cy=\"300\" r=\"4\" fill=\"#ffffff\"/></svg>"
+{
+  let rr = 285.0
+  var dot = "1.5"
+  if n <= 60 {
+    dot = "5"
+  } else if n <= 400 {
+    dot = "3"
+  }
+  var parts: List[Text] = ["<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 600 600\" class=\"rays\">",
+    "<circle cx=\"300\" cy=\"300\" r=\"292\" fill=\"#0d1117\" stroke=\"#30363d\" stroke-width=\"2\"/>"]
+  for i in 0..dots_drawn(n) {
+    let a = 2.0 * math_pi * float(i) / float(n) - math_pi / 2.0
+    parts.push("<circle cx=\"" + fix2(300.0 + rr * math_cos(a)) + "\" cy=\"" + fix2(300.0 + rr * math_sin(a)) + "\" r=\"" + dot + "\" fill=\"#8b949e\"/>")
+  }
+  var idx = len(ps) - 1                     // the biggest first, so the small ones stay on top
+  while idx >= 0 {
+    let p = ps[idx]
+    let c = hit_colour(idx)
+    if p == 2 {
+      parts.push("<line x1=\"300.00\" y1=\"15.00\" x2=\"300.00\" y2=\"585.00\" stroke=\"" + c + "\" stroke-width=\"3\"/>")
+    } else if p <= poly_max {
+      var pts: List[Text] = []
+      for j in 0..p {
+        let a = 2.0 * math_pi * float(j) / float(p) - math_pi / 2.0
+        pts.push(fix2(300.0 + rr * math_cos(a)) + "," + fix2(300.0 + rr * math_sin(a)))
+      }
+      parts.push("<polygon points=\"" + join(pts, " ") + "\" fill=\"none\" stroke=\"" + c + "\" stroke-width=\"2.5\" stroke-linejoin=\"round\"/>")
+    }
+    idx = idx - 1
+  }
+  parts.push("<circle cx=\"300\" cy=\"300\" r=\"4\" fill=\"#ffffff\"/></svg>")
+  return join(parts, "")
+}
+
+fn hit_json(n: Int, h: Hit, colour: Text) -> Text
+  ex hit_json(12, Hit(p: 2, e: 2, how: "углы"), "#fff") == "{\"p\":\"2\",\"e\":\"2\",\"how\":\"углы\",\"colour\":\"#fff\",\"drawn\":true,\"powers\":[{\"pe\":\"2\",\"deg\":\"180\",\"k\":\"6\"},{\"pe\":\"4\",\"deg\":\"90\",\"k\":\"3\"}]}"
+  ex contains(hit_json(2018, Hit(p: 1009, e: 1, how: "остаток — простое"), "#fff"), "\"drawn\":false,\"powers\":[{\"pe\":\"1 009\",\"deg\":\"0.356788899900…\",\"k\":\"2\"}]")
+{
+  var pw: List[Text] = []
+  var q = 1
+  for _j in 0..h.e {
+    q = q * h.p
+    pw.push("{\"pe\":" + jstr(group(q)) + ",\"deg\":" + jstr(deg_text(1, q, 12)) + ",\"k\":" + jstr(group(n / q)) + "}")
+  }
+  var drawn = "false"
+  if h.p <= poly_max {
+    drawn = "true"
+  }
+  return "{\"p\":" + jstr(group(h.p)) + ",\"e\":" + jstr(show(h.e)) + ",\"how\":" + jstr(h.how) + ",\"colour\":" + jstr(colour) +
+    ",\"drawn\":" + drawn + ",\"powers\":[" + join(pw, ",") + "]}"
+}
+
+fn factors_answer(raw_n: Text, raw_lim: Text) -> WebAnswer
+  ex factors_answer("abc", "") == jerr("Нужно целое число от 2 до 9 223 372 036 854 775 807 (2^63 − 1).")
+  ex factors_answer("1", "") == jerr("Нужно целое число от 2 до 9 223 372 036 854 775 807 (2^63 − 1).")
+  ex factors_answer("30", "x") == jerr("Простые для сравнения — до числа от 2 до 1 000 000.")
+  ex contains(factors_answer("30", "").body, "\"lines\":[\"30 = 2 × 3 × 5\",\"Сравнил углы 360°/p всех простых до 30 (их 10) с углами 30 точек (их 15). Совпавших углов: 3.\",\"Сравнение нашло всё разложение.\"]")
+  ex contains(factors_answer("2018", "").body, "\"2 018 = 2 × 1 009\",\"Сравнил углы 360°/p всех простых до 1 000 (их 168)")
+  ex contains(factors_answer("2018", "").body, "Остаток 1 009: его множители больше 1 000, в списке простых их нет; остаток — простое число.")
+  ex contains(factors_answer("97", "50").body, "всех простых до 50 (их 15) с углами 97 точек (их 48). Совпавших углов: 0.")
+  ex contains(factors_answer("12", "").body, "\"rows\":[{\"p\":\"2\",\"e\":\"2\"")
+  ex contains(factors_answer("1000000016000000063", "").body, "разложил его другим способом (ρ Полларда): 1 000 000 007 × 1 000 000 009.")
+{
+  let bad = jerr("Нужно целое число от 2 до " + group(int_max) + " (2^63 − 1).")
+  var lim = cmp_default
+  if raw_lim != "" {
+    match parse_num(raw_lim) {
+      none => { lim = -1 }
+      some(x) => { lim = x }
+    }
+    if lim < 2 or lim > cmp_max {
+      return jerr("Простые для сравнения — до числа от 2 до " + group(cmp_max) + ".")
+    }
+  }
+  match parse_num(raw_n) {
+    none => { return bad }
+    some(n) => {
+      if n < 2 {
+        return bad
+      }
+      let found = angle_hits(n, lim)
+      let rest = hits_rest(n, found)
+      var all = found
+      for h in rest_hits(rest) {
+        all.push(h)
+      }
+      var compared = 0
+      for p in small_primes(lim) {
+        if p <= n {
+          compared = compared + 1
+        }
+      }
+      var head = group(n) + " = " + factor_text(factor(n))
+      if is_prime(n) {
+        head = head + " (простое)"
+      }
+      var top = lim
+      if n < top {
+        top = n
+      }
+      var lines = [head, "Сравнил углы 360°/p всех простых до " + group(top) + " (их " + group(compared) + ") с углами " + group(n) +
+        " точек (их " + group(n / 2) + "). Совпавших углов: " + group(len(found)) + "."]
+      if rest == 1 {
+        lines.push("Сравнение нашло всё разложение.")
+      } else if is_prime(rest) {
+        lines.push("Остаток " + group(rest) + ": его множители больше " + group(lim) + ", в списке простых их нет; остаток — простое число.")
+      } else {
+        lines.push("Остаток " + group(rest) + ": его множители больше " + group(lim) + ", в списке простых их нет; разложил его другим способом (ρ Полларда): " + factor_text(factor(rest)) + ".")
+      }
+      var rows: List[Text] = []
+      var ps: List[Int] = []
+      var i = 0
+      while i < len(all) {
+        rows.push(hit_json(n, all[i], hit_colour(i)))
+        ps.push(all[i].p)
+        i = i + 1
+      }
+      return web_json(200, "{\"n\":" + jstr(show(n)) + ",\"lines\":" + jtexts(lines) + ",\"rows\":[" + join(rows, ",") +
+        "],\"svg\":" + jstr(factors_svg(n, ps)) + "}")
+    }
+  }
+}
+
 // ---------- jobs ----------
 
 fn empty_site(first_id: Int) -> Site
@@ -642,6 +880,7 @@ fn handle(r: WebReq, s: Site, now: Int, page: Text) -> Step
   ex handle(web_req_get("/api/check?n=97"), empty_site(1), 0, "P") == Step(ans: check_answer(web_req_get("/api/check?n=97")), site: empty_site(1))
   ex handle(web_req_get("/api/rays?p=7"), empty_site(1), 0, "P") == Step(ans: rays_answer("7"), site: empty_site(1))
   ex handle(web_req_get("/api/angles?n=7&k=2"), empty_site(1), 0, "P") == Step(ans: angles_answer("7", "2", ""), site: empty_site(1))
+  ex handle(web_req_get("/api/factors?n=30&upto=100"), empty_site(1), 0, "P") == Step(ans: factors_answer("30", "100"), site: empty_site(1))
   ex handle(web_req_get("/api/start?from=1&to=100"), empty_site(5), 9, "P") == start_job(empty_site(5), web_req_get("/api/start?from=1&to=100"), 9)
   ex handle(web_req_get("/api/job?id=3"), empty_site(5), 9, "P") == Step(ans: jerr("Такого задания нет (прошёл час или сервер перезапускали)."), site: empty_site(5))
   ex handle(web_req_get("/api/job?id=3"), Site(jobs: [Job(id: 3, run: new_run(1, 9, 0), seen: 0)], next_id: 4), 9, "P") == Step(ans: web_json(200, job_json(Job(id: 3, run: new_run(1, 9, 0), seen: 9))), site: Site(jobs: [Job(id: 3, run: new_run(1, 9, 0), seen: 9)], next_id: 4))
@@ -655,6 +894,7 @@ fn handle(r: WebReq, s: Site, now: Int, page: Text) -> Step
     "/api/check" => { return same with { ans: check_answer(r) } }
     "/api/rays" => { return same with { ans: rays_answer(or_else(web_param(r, "p"), "")) } }
     "/api/angles" => { return same with { ans: angles_answer(or_else(web_param(r, "n"), ""), or_else(web_param(r, "k"), "1"), or_else(web_param(r, "from"), "")) } }
+    "/api/factors" => { return same with { ans: factors_answer(or_else(web_param(r, "n"), ""), or_else(web_param(r, "upto"), "")) } }
     "/api/start" => { return start_job(s, r, now) }
     "/api/job", "/api/stop" => {
       match find_job(s, job_id(r)) {
