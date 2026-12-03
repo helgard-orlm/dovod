@@ -7,6 +7,7 @@
 <style>
   :root { --bg:#f6f7f9; --card:#fff; --line:#dde1e6; --ink:#1c2128; --muted:#5b6570; --acc:#2f6fdb; }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
   main { max-width: 980px; margin: 0 auto; padding: 18px 14px 40px; }
   h1 { font-size: 22px; margin: 4px 0 14px; }
@@ -100,11 +101,19 @@
   <legend>n точек на круге через равные промежутки: какие углы бывают между лучами к двум из них</legend>
   <div class="row"><input type="text" id="an" value="12"><button class="main" id="ago">Найти все углы</button></div>
   <div class="row" id="apresets"><span class="muted">например:</span></div>
-  <p class="muted">Две точки через k шагов (короткой дорогой) видны из центра под углом 360°·k/n, k = 1…n/2. Нажми на строку таблицы — нарисую этот угол.</p>
+  <p class="muted">Две точки через k шагов (короткой дорогой) видны из центра под углом 360°·k/n, k = 1…n/2. Нажми на строку таблицы — нарисую этот угол. Число точек — любое до 2^63 − 1; большие считаются дольше, таблица идёт страницами.</p>
   <div class="lines" id="alines"></div>
   <div class="split">
     <div class="pic" id="apic"></div>
-    <div class="tbl"><table id="atable"></table></div>
+    <div class="tbl">
+      <div class="row" id="apager" hidden>
+        <button data-go="first">«</button><button data-go="prev">‹ назад</button>
+        <span id="arange" class="muted"></span>
+        <button data-go="next">вперёд ›</button><button data-go="last">»</button>
+        <input type="text" id="ajump" placeholder="к углу k" style="flex:0 1 130px"><button data-go="jump">→</button>
+      </div>
+      <table id="atable"></table>
+    </div>
   </div>
 </fieldset>
 </section>
@@ -209,40 +218,60 @@ function tab(n) {
   location.hash = n === 2 ? 'angles' : '';
 }
 $('t1').onclick = () => tab(1);
-$('t2').onclick = () => { tab(2); if (!$('atable').rows.length) angles(1); };
 
 // ---- tab 2: angles ----
-let aN = null;
-[2, 3, 4, 5, 6, 7, 12, 13, 30, 31, 60, 97].forEach(n => {
-  const b = document.createElement('button'); b.textContent = n; b.onclick = () => { $('an').value = n; angles(1); };
+// numbers go both ways as text and are moved with BigInt: n can be up to 2^63 − 1
+let aN = null, aFrom = null, aHalf = 0n, aPage = 500n, aK = '1';
+[2, 3, 4, 5, 6, 7, 12, 13, 30, 31, 60, 97, '10^6', '2^61-1'].forEach(n => {
+  const b = document.createElement('button'); b.textContent = n; b.onclick = () => { $('an').value = n; angles('1', ''); };
   $('apresets').appendChild(b);
 });
 function mark(k) {
-  [...$('atable').rows].forEach(tr => tr.classList.toggle('on', tr.dataset.k == k));
+  [...$('atable').rows].forEach(tr => tr.classList.toggle('on', tr.dataset.k === k));
 }
-async function angles(k) {
-  const r = await api('/api/angles', {n: $('an').value, k: k});
+async function angles(k, from) {
+  const r = await api('/api/angles', {n: $('an').value, k: k, from: from});
   if (r.error) {
     $('alines').innerHTML = '<p class="err"></p>'; $('alines').firstChild.textContent = r.error;
-    $('apic').innerHTML = ''; $('atable').innerHTML = ''; aN = null; return;
+    $('apic').innerHTML = ''; $('atable').innerHTML = ''; $('apager').hidden = true; aN = null; return;
   }
   $('apic').innerHTML = r.svg;
+  aK = r.k;
   if (aN !== r.n) {
-    aN = r.n;
     $('alines').innerHTML = '';
     r.lines.forEach(t => { const p = document.createElement('p'); p.textContent = t; $('alines').appendChild(p); });
+  }
+  if (aN !== r.n || aFrom !== r.from) {
+    aN = r.n; aFrom = r.from; aHalf = BigInt(r.half); aPage = BigInt(r.page);
     const t = $('atable'); t.innerHTML = '<tr><th>через k</th><th>угол</th><th>°′″</th><th>пар точек</th><th>совпадает с</th></tr>';
     r.rows.forEach(w => {
       const tr = t.insertRow(); tr.dataset.k = w.k;
-      [w.k, w.deg + '°', w.dms, w.pairs, w.note].forEach(v => { tr.insertCell().textContent = v; });
-      tr.onclick = () => angles(w.k);
+      [nb(w.k), w.deg + '°', w.dms, w.pairs, w.note].forEach(v => { tr.insertCell().textContent = v; });
+      tr.onclick = () => angles(w.k, aFrom);
     });
+    const f = BigInt(r.from), last = f + BigInt(r.rows.length) - 1n;
+    $('apager').hidden = aHalf <= aPage;
+    $('arange').textContent = 'k = ' + nb(f) + '…' + nb(last) + ' из ' + nb(aHalf);
   }
   mark(r.k);
 }
-$('ago').onclick = () => angles(1);
-$('an').onkeydown = e => { if (e.key === 'Enter') angles(1); };
-if (location.hash === '#angles') { tab(2); angles(1); }
+document.querySelectorAll('#apager button').forEach(b => b.onclick = () => {
+  if (aN === null) return;
+  let f = BigInt(aFrom);
+  const g = b.dataset.go;
+  if (g === 'first') f = 1n;
+  if (g === 'prev') f = f - aPage;
+  if (g === 'next') f = f + aPage;
+  if (g === 'last') f = aHalf;                       // the server moves it back to a full last page
+  if (g === 'jump') { angles($('ajump').value.replace(/[\s_]/g, ''), ''); return; }
+  if (f < 1n) f = 1n;
+  angles(aK, String(f));
+});
+$('ajump').onkeydown = e => { if (e.key === 'Enter') angles($('ajump').value.replace(/[\s_]/g, ''), ''); };
+$('ago').onclick = () => angles('1', '');
+$('an').onkeydown = e => { if (e.key === 'Enter') angles('1', ''); };
+$('t2').onclick = () => { tab(2); if (!$('atable').rows.length) angles('1', ''); };
+if (location.hash === '#angles') { tab(2); angles('1', ''); }
 
 // a job started before a reload is picked up again
 const old = localStorage.getItem('primer_job');
