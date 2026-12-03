@@ -114,16 +114,19 @@ fn rays_svg(p: Int) -> Text
   return join(parts, "")
 }
 
-// 360/p written out by long division, `digits` places after the point; "…" when it does not end there
-fn deg_text(p: Int, digits: Int) -> Text
-  need p >= 1 and p <= 900000000000000000 and digits >= 0
-  ex deg_text(2, 12) == "180"
-  ex deg_text(7, 12) == "51.428571428571…"
-  ex deg_text(16, 12) == "22.5"
-  ex deg_text(1000003, 6) == "0.000359…"
+// 360·k/n written out by long division, `digits` places after the point; "…" when it does not end there
+fn deg_text(k: Int, n: Int, digits: Int) -> Text
+  need k >= 0 and k <= 1000000 and n >= 1 and n <= 900000000000000000 and digits >= 0
+  ex deg_text(1, 2, 12) == "180"
+  ex deg_text(1, 7, 12) == "51.428571428571…"
+  ex deg_text(1, 16, 12) == "22.5"
+  ex deg_text(1, 1000003, 6) == "0.000359…"
+  ex deg_text(3, 7, 2) == "154.28…"
+  ex deg_text(5, 12, 12) == "150"
 {
-  let whole = 360 / p
-  var rest = 360 % p
+  let p = n
+  let whole = 360 * k / p
+  var rest = 360 * k % p
   if rest == 0 {
     return show(whole)
   }
@@ -140,14 +143,15 @@ fn deg_text(p: Int, digits: Int) -> Text
   return out
 }
 
-// 360/p as degrees, minutes, seconds (seconds to hundredths, rounded)
-fn dms_text(p: Int) -> Text
-  need p >= 1
-  ex dms_text(7) == "51° 25′ 42.86″"
-  ex dms_text(2) == "180° 0′ 0.00″"
-  ex dms_text(997) == "0° 21′ 39.90″"
+// 360·k/n as degrees, minutes, seconds (seconds to hundredths, rounded)
+fn dms_text(k: Int, n: Int) -> Text
+  need k >= 0 and k <= 1000000 and n >= 1
+  ex dms_text(1, 7) == "51° 25′ 42.86″"
+  ex dms_text(1, 2) == "180° 0′ 0.00″"
+  ex dms_text(1, 997) == "0° 21′ 39.90″"
+  ex dms_text(3, 7) == "154° 17′ 8.57″"
 {
-  let t = (129600000 + p / 2) / p          // hundredths of an arc second
+  let t = (129600000 * k + n / 2) / n      // hundredths of an arc second
   let sec = t % 6000
   var frac = show(sec % 100)
   if sec % 100 < 10 {
@@ -179,9 +183,9 @@ fn rays_answer(raw: Text) -> WebAnswer
       }
       var deg = "0.000000000000…"                // past 9·10^17 the long division would overflow; 360/p < 10^-12 there anyway
       if p <= 900000000000000000 {
-        deg = deg_text(p, 12)
+        deg = deg_text(1, p, 12)
       }
-      var lines = [group(p) + " лучей, угол между соседними: 360° / " + group(p) + " = " + deg + "°", "= " + dms_text(p)]
+      var lines = [group(p) + " лучей, угол между соседними: 360° / " + group(p) + " = " + deg + "°", "= " + dms_text(1, p)]
       var svg = ""
       if p <= ray_max {
         svg = rays_svg(p)
@@ -189,6 +193,130 @@ fn rays_answer(raw: Text) -> WebAnswer
         lines.push("Больше " + group(ray_max) + " лучей не рисую: по краю круга всего ~1800 точек экрана, лучи слились бы в сплошной диск.")
       }
       return web_json(200, "{\"p\":" + jstr(show(p)) + ",\"lines\":" + jtexts(lines) + ",\"svg\":" + jstr(svg) + "}")
+    }
+  }
+}
+
+// ---------- tab 2: every angle between two of n points ----------
+
+// n points at equal steps round a circle (the ends of the n rays). Two points k steps apart (the short
+// way round) are seen from the centre at 360°·k/n, k = 1..n/2 — so there are exactly n/2 (rounded down)
+// different angles. k steps apart: n pairs; k = n/2 (n even, the two ends of a diameter): n/2 pairs.
+// When k and n share a divisor g, the angle is also one of the angles of n/g points:
+// for a prime n that never happens — each of its angles belongs to it alone.
+
+fn angle_pairs(n: Int, k: Int) -> Int
+  need n >= 2 and k >= 1 and 2 * k <= n
+  ex angle_pairs(4, 1) == 4
+  ex angle_pairs(4, 2) == 2
+  ex angle_pairs(7, 3) == 7
+{
+  if 2 * k == n {
+    return n / 2
+  }
+  return n
+}
+
+fn angle_note(n: Int, k: Int) -> Text
+  need n >= 2 and k >= 1 and 2 * k <= n
+  ex angle_note(7, 3) == ""
+  ex angle_note(12, 4) == "как у 3 точек (через 1)"
+  ex angle_note(12, 6) == "как у 2 точек (через 1)"
+  ex angle_note(12, 5) == ""
+{
+  let g = gcd(k, n)
+  if g == 1 {
+    return ""
+  }
+  return "как у " + group(n / g) + " точек (через " + group(k / g) + ")"
+}
+
+// the circle with n points; the rays to point 0 (top) and point k, an arc between them and the angle
+fn angle_svg(n: Int, k: Int) -> Text
+  need n >= 2 and n <= 20000 and k >= 1 and 2 * k <= n
+  ex len(split(angle_svg(12, 4), "<circle")) == 12 + 3
+  ex contains(angle_svg(4, 1), "<line x1=\"300\" y1=\"300\" x2=\"585.00\" y2=\"300.00\"")
+  ex contains(angle_svg(4, 1), "<path d=\"M 300 225 A 75 75 0 0 1 375.00 300.00\"")
+  ex contains(angle_svg(4, 1), ">90°</text>")
+  ex contains(angle_svg(7, 3), ">154.28…°</text>")
+  ex contains(angle_svg(7, 1), "r=\"5\"")
+  ex contains(angle_svg(500, 1), "r=\"1.5\"")
+  ex contains(angle_svg(97, 1), "r=\"3\"")
+{
+  let rr = 285.0
+  var dot = "1.5"
+  if n <= 60 {
+    dot = "5"
+  } else if n <= 400 {
+    dot = "3"
+  }
+  var parts: List[Text] = ["<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 600 600\" class=\"rays\">",
+    "<circle cx=\"300\" cy=\"300\" r=\"292\" fill=\"#0d1117\" stroke=\"#30363d\" stroke-width=\"2\"/>"]
+  for i in 0..n {
+    let a = 2.0 * math_pi * float(i) / float(n) - math_pi / 2.0
+    var colour = "#8b949e"
+    if i == 0 or i == k {
+      colour = "#ffd33d"
+    }
+    parts.push("<circle cx=\"" + fix2(300.0 + rr * math_cos(a)) + "\" cy=\"" + fix2(300.0 + rr * math_sin(a)) + "\" r=\"" + dot + "\" fill=\"" + colour + "\"/>")
+  }
+  let b = 2.0 * math_pi * float(k) / float(n) - math_pi / 2.0
+  parts.push("<line x1=\"300\" y1=\"300\" x2=\"300.00\" y2=\"15.00\" stroke=\"#ffd33d\" stroke-width=\"2.5\"/>")
+  parts.push("<line x1=\"300\" y1=\"300\" x2=\"" + fix2(300.0 + rr * math_cos(b)) + "\" y2=\"" + fix2(300.0 + rr * math_sin(b)) + "\" stroke=\"#ffd33d\" stroke-width=\"2.5\"/>")
+  parts.push("<path d=\"M 300 225 A 75 75 0 0 1 " + fix2(300.0 + 75.0 * math_cos(b)) + " " + fix2(300.0 + 75.0 * math_sin(b)) + "\" fill=\"none\" stroke=\"#58a6ff\" stroke-width=\"3\"/>")
+  let mid = 2.0 * math_pi * float(k) / float(2 * n) - math_pi / 2.0
+  parts.push("<text x=\"" + fix2(300.0 + 120.0 * math_cos(mid)) + "\" y=\"" + fix2(306.0 + 120.0 * math_sin(mid)) + "\" fill=\"#58a6ff\" font-size=\"22\" font-family=\"sans-serif\" text-anchor=\"middle\">" + deg_text(k, n, 2) + "°</text>")
+  parts.push("<circle cx=\"300\" cy=\"300\" r=\"4\" fill=\"#ffffff\"/></svg>")
+  return join(parts, "")
+}
+
+fn angles_answer(raw_n: Text, raw_k: Text) -> WebAnswer
+  ex angles_answer("x", "1") == jerr("Нужно целое число точек от 2 до 20 000.")
+  ex angles_answer("1", "1") == jerr("Нужно целое число точек от 2 до 20 000.")
+  ex angles_answer("20001", "1") == jerr("Нужно целое число точек от 2 до 20 000.")
+  ex contains(angles_answer("4", "1").body, "\"rows\":[{\"k\":1,\"deg\":\"90\",\"dms\":\"90° 0′ 0.00″\",\"pairs\":\"4\",\"note\":\"\"},{\"k\":2,\"deg\":\"180\",\"dms\":\"180° 0′ 0.00″\",\"pairs\":\"2\",\"note\":\"как у 2 точек (через 1)\"}]")
+  ex contains(angles_answer("4", "1").body, "\"lines\":[\"4 точки (не простое: 2^2), разных углов между ними: 2, пар точек: 6.\",\"1 из 2 углов совпадают с углами меньшего числа точек.\"]")
+  ex contains(angles_answer("7", "9").body, "\"lines\":[\"7 точек (простое), разных углов между ними: 3, пар точек: 21.\",\"Простое: ни один угол не совпадает с углами меньшего числа точек.\"]")
+  ex contains(angles_answer("7", "9").body, "\"k\":1,\"svg\":")
+  ex contains(angles_answer("7", "2").body, "\"k\":2,\"svg\":")
+{
+  let bad = jerr("Нужно целое число точек от 2 до " + group(20000) + ".")
+  match parse_num(raw_n) {
+    none => { return bad }
+    some(n) => {
+      if n < 2 or n > 20000 {
+        return bad
+      }
+      var kk = or_else(parse_int(raw_k), 1)
+      if kk < 1 or 2 * kk > n {
+        kk = 1
+      }
+      var rows: List[Text] = []
+      var shared = 0
+      for k in 1..n / 2 + 1 {
+        let note = angle_note(n, k)
+        if note != "" {
+          shared = shared + 1
+        }
+        rows.push("{\"k\":" + show(k) + ",\"deg\":" + jstr(deg_text(k, n, 12)) + ",\"dms\":" + jstr(dms_text(k, n)) +
+          ",\"pairs\":" + jstr(group(angle_pairs(n, k))) + ",\"note\":" + jstr(note) + "}")
+      }
+      var kind = "простое"
+      if not is_prime(n) {
+        kind = "не простое: " + factor_text(factor(n))
+      }
+      var word = " точек"
+      if n % 10 >= 2 and n % 10 <= 4 and (n % 100 < 12 or n % 100 > 14) {
+        word = " точки"
+      }
+      var lines = [group(n) + word + " (" + kind + "), разных углов между ними: " + group(n / 2) + ", пар точек: " + group(n * (n - 1) / 2) + "."]
+      if shared == 0 {
+        lines.push("Простое: ни один угол не совпадает с углами меньшего числа точек.")
+      } else {
+        lines.push(group(shared) + " из " + group(n / 2) + " углов совпадают с углами меньшего числа точек.")
+      }
+      return web_json(200, "{\"n\":" + show(n) + ",\"lines\":" + jtexts(lines) + ",\"rows\":[" + join(rows, ",") +
+        "],\"k\":" + show(kk) + ",\"svg\":" + jstr(angle_svg(n, kk)) + "}")
     }
   }
 }
@@ -392,6 +520,7 @@ fn handle(r: WebReq, s: Site, now: Int, page: Text) -> Step
   ex handle(web_req_get("/nope"), empty_site(1), 0, "P") == Step(ans: web_text(404, "нет такой страницы"), site: empty_site(1))
   ex handle(web_req_get("/api/check?n=97"), empty_site(1), 0, "P") == Step(ans: check_answer(web_req_get("/api/check?n=97")), site: empty_site(1))
   ex handle(web_req_get("/api/rays?p=7"), empty_site(1), 0, "P") == Step(ans: rays_answer("7"), site: empty_site(1))
+  ex handle(web_req_get("/api/angles?n=7&k=2"), empty_site(1), 0, "P") == Step(ans: angles_answer("7", "2"), site: empty_site(1))
   ex handle(web_req_get("/api/start?from=1&to=100"), empty_site(5), 9, "P") == start_job(empty_site(5), web_req_get("/api/start?from=1&to=100"), 9)
   ex handle(web_req_get("/api/job?id=3"), empty_site(5), 9, "P") == Step(ans: jerr("Такого задания нет (прошёл час или сервер перезапускали)."), site: empty_site(5))
   ex handle(web_req_get("/api/job?id=3"), Site(jobs: [Job(id: 3, run: new_run(1, 9, 0), seen: 0)], next_id: 4), 9, "P") == Step(ans: web_json(200, job_json(Job(id: 3, run: new_run(1, 9, 0), seen: 9))), site: Site(jobs: [Job(id: 3, run: new_run(1, 9, 0), seen: 9)], next_id: 4))
@@ -404,6 +533,7 @@ fn handle(r: WebReq, s: Site, now: Int, page: Text) -> Step
     "/" => { return Step(ans: web_html(200, page), site: s) }
     "/api/check" => { return same with { ans: check_answer(r) } }
     "/api/rays" => { return same with { ans: rays_answer(or_else(web_param(r, "p"), "")) } }
+    "/api/angles" => { return same with { ans: angles_answer(or_else(web_param(r, "n"), ""), or_else(web_param(r, "k"), "1")) } }
     "/api/start" => { return start_job(s, r, now) }
     "/api/job", "/api/stop" => {
       match find_job(s, job_id(r)) {

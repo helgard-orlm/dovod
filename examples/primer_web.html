@@ -29,11 +29,25 @@
   .pic { display:flex; justify-content:center; }
   .pic svg { width:min(600px, 100%); height:auto; }
   .lines p { margin:4px 0; }
+  .tabs { display:flex; gap:6px; margin:0 0 14px; border-bottom:1px solid var(--line); }
+  .tabs button { border:1px solid var(--line); border-bottom:none; border-radius:8px 8px 0 0; background:#eef0f3; margin-bottom:-1px; }
+  .tabs button.on { background:var(--card); color:var(--acc); font-weight:600; }
+  .split { display:flex; flex-wrap:wrap; gap:14px; align-items:flex-start; }
+  .split .pic { flex:1 1 380px; }
+  .split .tbl { flex:1 1 380px; max-height:620px; overflow:auto; }
+  #atable td:first-child { width:auto; color:var(--ink); }
+  #atable tr { cursor:pointer; }
+  #atable td { white-space:nowrap; }
+  #atable tr:hover td { background:#eef4ff; }
+  #atable tr.on td { background:#fff4c2; }
+  #atable th { text-align:left; font-weight:600; font-size:14px; color:var(--muted); padding:6px 8px; position:sticky; top:0; background:var(--card); }
 </style>
 </head>
 <body>
 <main>
 <h1>Primer — простые числа <span class="muted">(считает сервер Parrot)</span></h1>
+<div class="tabs"><button id="t1" class="on">Простые и лучи</button><button id="t2">Углы между точками</button></div>
+<section id="tab1">
 
 <fieldset>
   <legend>Все простые в диапазоне (до 10^14)</legend>
@@ -78,6 +92,22 @@
   <div class="lines" id="rlines"></div>
   <div class="pic" id="pic"></div>
 </fieldset>
+
+</section>
+
+<section id="tab2" hidden>
+<fieldset>
+  <legend>n точек на круге через равные промежутки: какие углы бывают между лучами к двум из них</legend>
+  <div class="row"><input type="text" id="an" value="12"><button class="main" id="ago">Найти все углы</button></div>
+  <div class="row" id="apresets"><span class="muted">например:</span></div>
+  <p class="muted">Две точки через k шагов (короткой дорогой) видны из центра под углом 360°·k/n, k = 1…n/2. Нажми на строку таблицы — нарисую этот угол.</p>
+  <div class="lines" id="alines"></div>
+  <div class="split">
+    <div class="pic" id="apic"></div>
+    <div class="tbl"><table id="atable"></table></div>
+  </div>
+</fieldset>
+</section>
 
 <p class="muted">Числа можно писать так: 1000000, 1 000 000, 1e9, 10^12+39, 2^61-1.</p>
 </main>
@@ -171,6 +201,48 @@ async function draw(scroll) {
 }
 $('draw').onclick = () => draw(false);
 $('p').onkeydown = e => { if (e.key === 'Enter') draw(false); };
+
+// ---- tabs ----
+function tab(n) {
+  $('tab1').hidden = n !== 1; $('tab2').hidden = n !== 2;
+  $('t1').classList.toggle('on', n === 1); $('t2').classList.toggle('on', n === 2);
+  location.hash = n === 2 ? 'angles' : '';
+}
+$('t1').onclick = () => tab(1);
+$('t2').onclick = () => { tab(2); if (!$('atable').rows.length) angles(1); };
+
+// ---- tab 2: angles ----
+let aN = null;
+[2, 3, 4, 5, 6, 7, 12, 13, 30, 31, 60, 97].forEach(n => {
+  const b = document.createElement('button'); b.textContent = n; b.onclick = () => { $('an').value = n; angles(1); };
+  $('apresets').appendChild(b);
+});
+function mark(k) {
+  [...$('atable').rows].forEach(tr => tr.classList.toggle('on', tr.dataset.k == k));
+}
+async function angles(k) {
+  const r = await api('/api/angles', {n: $('an').value, k: k});
+  if (r.error) {
+    $('alines').innerHTML = '<p class="err"></p>'; $('alines').firstChild.textContent = r.error;
+    $('apic').innerHTML = ''; $('atable').innerHTML = ''; aN = null; return;
+  }
+  $('apic').innerHTML = r.svg;
+  if (aN !== r.n) {
+    aN = r.n;
+    $('alines').innerHTML = '';
+    r.lines.forEach(t => { const p = document.createElement('p'); p.textContent = t; $('alines').appendChild(p); });
+    const t = $('atable'); t.innerHTML = '<tr><th>через k</th><th>угол</th><th>°′″</th><th>пар точек</th><th>совпадает с</th></tr>';
+    r.rows.forEach(w => {
+      const tr = t.insertRow(); tr.dataset.k = w.k;
+      [w.k, w.deg + '°', w.dms, w.pairs, w.note].forEach(v => { tr.insertCell().textContent = v; });
+      tr.onclick = () => angles(w.k);
+    });
+  }
+  mark(r.k);
+}
+$('ago').onclick = () => angles(1);
+$('an').onkeydown = e => { if (e.key === 'Enter') angles(1); };
+if (location.hash === '#angles') { tab(2); angles(1); }
 
 // a job started before a reload is picked up again
 const old = localStorage.getItem('primer_job');
