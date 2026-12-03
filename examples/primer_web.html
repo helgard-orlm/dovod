@@ -128,8 +128,9 @@
 <fieldset>
   <legend>Множители через углы: какие углы простых чисел есть среди углов n точек</legend>
   <div class="row">число <input type="text" id="fn" value="30"> простые для сравнения до <input type="text" id="fup" value="1000" style="flex:0 1 140px"><button class="main" id="fgo">Найти множители</button></div>
+  <div class="row"><label><input type="checkbox" id="fdown"> искать с конца — от √n вниз к 2 (без галочки — с начала, от 2 вверх)</label></div>
   <div class="row" id="fpresets"><span class="muted">например:</span></div>
-  <p class="muted">У простого p угол между соседними лучами 360°/p. Среди углов n точек (360°·k/n) он может стоять только на месте k = n/p — и стоит там ровно тогда, когда n делится на p. Сравниваются дроби точно, не десятичные знаки. Если у числа есть множители больше списка простых, они остаются «остатком»: его разбираю другим способом. На круге — многоугольник каждого найденного простого (у 2 — диаметр).</p>
+  <p class="muted">У простого p угол между соседними лучами 360°/p. Среди углов n точек (360°·k/n) он может стоять только на месте k = n/p — и стоит там ровно тогда, когда n делится на p. Сравниваются дроби точно, не десятичные знаки. Каждое совпадение делит число, и граница поиска √ остатка сразу уменьшается — дальше ищем уже в меньшем числе. Если у числа есть множители больше списка простых, они остаются «остатком»: его разбираю другим способом. На круге — многоугольник каждого найденного простого (у 2 — диаметр).</p>
   <div class="lines" id="flines"></div>
   <div class="split">
     <div class="pic" id="fpic"></div>
@@ -293,15 +294,15 @@ $('t2').onclick = () => { tab(2); if (!$('atable').rows.length) angles('1', '');
 if (location.hash === '#angles') { tab(2); angles('1', ''); }
 
 // ---- tab 3: factors by angles ----
-[30, 12, 60, 91, 97, 210, 360, 1001, 2310, 9797, 2018, '2^61-1', '9223372036854775807', '1000000016000000063'].forEach(n => {
+[3575, 30, 12, 60, 91, 97, 210, 360, 1001, 2310, 9797, 2018, '2^61-1', '9223372036854775807', '1000000016000000063'].forEach(n => {
   const b = document.createElement('button'); b.textContent = n; b.onclick = () => { $('fn').value = n; factors(); };
   $('fpresets').appendChild(b);
 });
 async function factors() {
-  const r = await api('/api/factors', {n: $('fn').value, upto: $('fup').value});
+  const r = await api('/api/factors', {n: $('fn').value, upto: $('fup').value, order: $('fdown').checked ? 'down' : 'up'});
   $('flines').innerHTML = ''; $('fpic').innerHTML = ''; $('ftable').innerHTML = '';
   if (r.error) { $('flines').innerHTML = '<p class="err"></p>'; $('flines').firstChild.textContent = r.error; return; }
-  r.lines.forEach((t, i) => { const p = document.createElement('p'); p.textContent = t; if (i === 0) p.style.fontWeight = '600'; $('flines').appendChild(p); });
+  r.lines.forEach((t, i) => { const p = document.createElement('p'); p.textContent = t; if (i === 0) p.style.fontWeight = '600'; if (t.startsWith('проверка ')) p.className = 'muted'; $('flines').appendChild(p); });
   $('fpic').innerHTML = r.svg;
   const t = $('ftable');
   t.innerHTML = '<tr><th>простое</th><th>угол 360°/p</th><th>место: k = n/p</th><th>как найдено</th></tr>';
@@ -320,6 +321,7 @@ async function factors() {
 $('fgo').onclick = factors;
 $('fn').onkeydown = e => { if (e.key === 'Enter') factors(); };
 $('fup').onkeydown = e => { if (e.key === 'Enter') factors(); };
+$('fdown').onchange = factors;
 $('t3').onclick = () => { tab(3); if (!$('ftable').rows.length) factors(); };
 if (location.hash === '#factors') { tab(3); factors(); }
 

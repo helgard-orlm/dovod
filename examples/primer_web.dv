@@ -466,48 +466,85 @@ fn angle_meets(n: Int, p: Int) -> Bool
   return k >= 1 and k * p == n
 }
 
-// the primes up to `limit` whose angle is in the list of n, each with how many times it divides n
-fn angle_hits(n: Int, limit: Int) -> List[Hit]
-  need n >= 2 and limit >= 2 and limit <= 1000000
-  ex angle_hits(30, 1000) == [Hit(p: 2, e: 1, how: "углы"), Hit(p: 3, e: 1, how: "углы"), Hit(p: 5, e: 1, how: "углы")]
-  ex angle_hits(12, 1000) == [Hit(p: 2, e: 2, how: "углы"), Hit(p: 3, e: 1, how: "углы")]
-  ex angle_hits(360, 1000) == [Hit(p: 2, e: 3, how: "углы"), Hit(p: 3, e: 2, how: "углы"), Hit(p: 5, e: 1, how: "углы")]
-  ex angle_hits(2018, 1000) == [Hit(p: 2, e: 1, how: "углы")]
-  ex angle_hits(97, 1000) == [Hit(p: 97, e: 1, how: "углы")]
-  ex angle_hits(97, 50) == []
+// The search with shrinking (helgard 03.12): compare the angles of the primes with the angles of what is
+// LEFT of n; every hit divides the rest, and the border √rest moves down with it. `down` = start from the
+// biggest prime under √n and go towards 2 ("с конца"); otherwise from 2 up ("с начала").
+// A prime above the border of the current rest is skipped without a comparison.
+record Search { hits: List[Hit], checks: Int, full: Int, steps: List[Text], rest: Int }
+
+fn search(n: Int, lim: Int, down: Bool) -> Search
+  need n >= 2 and lim >= 2 and lim <= 1000000
+  ex search(3575, 1000, false).checks == 5
+  ex search(3575, 1000, false).hits == [Hit(p: 5, e: 2, how: "углы"), Hit(p: 11, e: 1, how: "углы")]
+  ex search(3575, 1000, false).rest == 13
+  ex search(3575, 1000, false).full == 17
+  ex search(3575, 1000, true).checks == 14
+  ex search(3575, 1000, true).hits == [Hit(p: 13, e: 1, how: "углы"), Hit(p: 11, e: 1, how: "углы"), Hit(p: 5, e: 2, how: "углы")]
+  ex search(3575, 1000, true).rest == 1
+  ex search(3575, 1000, false).steps == ["проверка 3: угол 5 совпал (5 входит 2 раза) → осталось 143, граница √ = 11", "проверка 5: угол 11 совпал → осталось 13, граница √ = 3"]
+  ex search(2018, 1000, false).checks == 11
+  ex search(2018, 1000, false).rest == 1009
+  ex search(97, 1000, false) == Search(hits: [], checks: 4, full: 4, steps: [], rest: 97)
+  ex search(1000000016000000063, 1000, true).checks == 168
+  ex search(2, 1000, false) == Search(hits: [], checks: 0, full: 0, steps: [], rest: 2)
 {
-  let ps = small_primes(limit)
-  var out: List[Hit] = []
-  var i = 0
-  while i < len(ps) and ps[i] <= n {
-    let p = ps[i]
-    if angle_meets(n, p) {
-      var e = 0
-      var m = n
-      while m >= 2 and angle_meets(m, p) {  // the angle of p², p³… is in the list too: 360°/p^e at k = n/p^e
-        m = m / p
-        e = e + 1
-      }
-      out.push(Hit(p: p, e: e, how: "углы"))
-    }
-    i = i + 1
+  var top = isqrt(n)
+  if top > lim {
+    top = lim
   }
-  return out
+  let ps = small_primes(top)
+  var order: List[Int] = []
+  if down {
+    var i = len(ps) - 1
+    while i >= 0 {
+      order.push(ps[i])
+      i = i - 1
+    }
+  } else {
+    order = ps
+  }
+  var rest = n
+  var checks = 0
+  var hits: List[Hit] = []
+  var steps: List[Text] = []
+  for p in order {
+    if p <= rest / p {                       // p ≤ √rest, without squaring past 2^63
+      checks = checks + 1
+      if angle_meets(rest, p) {
+        var e = 0
+        while rest >= 2 and angle_meets(rest, p) {   // the angle of p², p³… is in the list too
+          rest = rest / p
+          e = e + 1
+        }
+        hits.push(Hit(p: p, e: e, how: "углы"))
+        var times = ""
+        if e > 1 {
+          times = " (" + group(p) + " входит " + show(e) + " раза)"
+        }
+        steps.push("проверка " + group(checks) + ": угол " + group(p) + " совпал" + times + " → осталось " + group(rest) +
+          ", граница √ = " + group(isqrt(rest)))
+      }
+    }
+  }
+  return Search(hits: hits, checks: checks, full: len(ps), steps: steps, rest: rest)
 }
 
-// what is left of n after taking out every prime the angles found
-fn hits_rest(n: Int, hs: List[Hit]) -> Int
-  ex hits_rest(30, angle_hits(30, 1000)) == 1
-  ex hits_rest(2018, angle_hits(2018, 1000)) == 1009
-  ex hits_rest(97, []) == 97
+// smallest first (the search "с конца" finds them from the big end)
+fn sort_hits(hs: List[Hit]) -> List[Hit]
+  ex sort_hits([Hit(p: 13, e: 1, how: "a"), Hit(p: 5, e: 2, how: "b"), Hit(p: 11, e: 1, how: "c")]) == [Hit(p: 5, e: 2, how: "b"), Hit(p: 11, e: 1, how: "c"), Hit(p: 13, e: 1, how: "a")]
+  ex sort_hits([]) == []
 {
-  var m = n
+  var out: List[Hit] = []
   for h in hs {
-    for _j in 0..h.e {
-      m = m / h.p
+    var i = len(out)
+    out.push(h)
+    while i > 0 and out[i - 1].p > h.p {
+      out[i] = out[i - 1]
+      i = i - 1
     }
+    out[i] = h
   }
-  return m
+  return out
 }
 
 // the rest is split by the other method (Pollard's rho); grouped like the hits
@@ -593,13 +630,13 @@ fn factors_svg(n: Int, ps: List[Int]) -> Text
 
 fn hit_json(n: Int, h: Hit, colour: Text) -> Text
   ex hit_json(12, Hit(p: 2, e: 2, how: "углы"), "#fff") == "{\"p\":\"2\",\"e\":\"2\",\"how\":\"углы\",\"colour\":\"#fff\",\"drawn\":true,\"powers\":[{\"pe\":\"2\",\"deg\":\"180\",\"k\":\"6\"},{\"pe\":\"4\",\"deg\":\"90\",\"k\":\"3\"}]}"
-  ex contains(hit_json(2018, Hit(p: 1009, e: 1, how: "остаток — простое"), "#fff"), "\"drawn\":false,\"powers\":[{\"pe\":\"1 009\",\"deg\":\"0.356788899900…\",\"k\":\"2\"}]")
+  ex contains(hit_json(2018, Hit(p: 1009, e: 1, how: "остаток — простое"), "#fff"), "\"drawn\":false,\"powers\":[{\"pe\":\"1 009\",\"deg\":\"0.356788…\",\"k\":\"2\"}]")
 {
   var pw: List[Text] = []
   var q = 1
   for _j in 0..h.e {
     q = q * h.p
-    pw.push("{\"pe\":" + jstr(group(q)) + ",\"deg\":" + jstr(deg_text(1, q, 12)) + ",\"k\":" + jstr(group(n / q)) + "}")
+    pw.push("{\"pe\":" + jstr(group(q)) + ",\"deg\":" + jstr(deg_text(1, q, 6)) + ",\"k\":" + jstr(group(n / q)) + "}")
   }
   var drawn = "false"
   if h.p <= poly_max {
@@ -609,16 +646,18 @@ fn hit_json(n: Int, h: Hit, colour: Text) -> Text
     ",\"drawn\":" + drawn + ",\"powers\":[" + join(pw, ",") + "]}"
 }
 
-fn factors_answer(raw_n: Text, raw_lim: Text) -> WebAnswer
-  ex factors_answer("abc", "") == jerr("Нужно целое число от 2 до 9 223 372 036 854 775 807 (2^63 − 1).")
-  ex factors_answer("1", "") == jerr("Нужно целое число от 2 до 9 223 372 036 854 775 807 (2^63 − 1).")
-  ex factors_answer("30", "x") == jerr("Простые для сравнения — до числа от 2 до 1 000 000.")
-  ex contains(factors_answer("30", "").body, "\"lines\":[\"30 = 2 × 3 × 5\",\"Сравнил углы 360°/p всех простых до 30 (их 10) с углами 30 точек (их 15). Совпавших углов: 3.\",\"Сравнение нашло всё разложение.\"]")
-  ex contains(factors_answer("2018", "").body, "\"2 018 = 2 × 1 009\",\"Сравнил углы 360°/p всех простых до 1 000 (их 168)")
-  ex contains(factors_answer("2018", "").body, "Остаток 1 009: его множители больше 1 000, в списке простых их нет; остаток — простое число.")
-  ex contains(factors_answer("97", "50").body, "всех простых до 50 (их 15) с углами 97 точек (их 48). Совпавших углов: 0.")
-  ex contains(factors_answer("12", "").body, "\"rows\":[{\"p\":\"2\",\"e\":\"2\"")
-  ex contains(factors_answer("1000000016000000063", "").body, "разложил его другим способом (ρ Полларда): 1 000 000 007 × 1 000 000 009.")
+fn factors_answer(raw_n: Text, raw_lim: Text, raw_order: Text) -> WebAnswer
+  ex factors_answer("abc", "", "") == jerr("Нужно целое число от 2 до 9 223 372 036 854 775 807 (2^63 − 1).")
+  ex factors_answer("1", "", "") == jerr("Нужно целое число от 2 до 9 223 372 036 854 775 807 (2^63 − 1).")
+  ex factors_answer("30", "x", "") == jerr("Простые для сравнения — до числа от 2 до 1 000 000.")
+  ex contains(factors_answer("3575", "", "").body, "\"lines\":[\"3 575 = 5^2 × 11 × 13\",\"С начала (от 2 вверх), со сжатием: проверок углов 5 из 17 (все простые до √3 575 = 59).\",\"проверка 3: угол 5 совпал (5 входит 2 раза) → осталось 143, граница √ = 11\",\"проверка 5: угол 11 совпал → осталось 13, граница √ = 3\",\"Остаток 13 — простое: до его границы √ = 3 совпадений нет.\"]")
+  ex contains(factors_answer("3575", "", "down").body, "С конца (от 59 вниз), со сжатием: проверок углов 14 из 17")
+  ex contains(factors_answer("3575", "", "down").body, "\"down\":true")
+  ex contains(factors_answer("3575", "", "down").body, "Остатка нет — всё разложение нашли углы.")
+  ex contains(factors_answer("3575", "", "down").body, "\"rows\":[{\"p\":\"5\",\"e\":\"2\"")
+  ex contains(factors_answer("97", "", "").body, "\"97 = 97 (простое)\",\"С начала (от 2 вверх), со сжатием: проверок углов 4 из 4 (все простые до √97 = 9).\",\"Остаток 97 — простое: до его границы √ = 9 совпадений нет.\"")
+  ex contains(factors_answer("2018", "10", "").body, "Остаток 1 009: проверены простые только до 10, а граница √ = 31; другим способом: остаток — простое.")
+  ex contains(factors_answer("1000000016000000063", "", "").body, "Остаток 1 000 000 016 000 000 063: проверены простые только до 1 000, а граница √ = 1 000 000 007; другим способом (ρ Полларда): 1 000 000 007 × 1 000 000 009.")
 {
   let bad = jerr("Нужно целое число от 2 до " + group(int_max) + " (2^63 − 1).")
   var lim = cmp_default
@@ -631,40 +670,48 @@ fn factors_answer(raw_n: Text, raw_lim: Text) -> WebAnswer
       return jerr("Простые для сравнения — до числа от 2 до " + group(cmp_max) + ".")
     }
   }
+  let down = raw_order == "down"
   match parse_num(raw_n) {
     none => { return bad }
     some(n) => {
       if n < 2 {
         return bad
       }
-      let found = angle_hits(n, lim)
-      let rest = hits_rest(n, found)
-      var all = found
-      for h in rest_hits(rest) {
-        all.push(h)
-      }
-      var compared = 0
-      for p in small_primes(lim) {
-        if p <= n {
-          compared = compared + 1
-        }
-      }
+      let sr = search(n, lim, down)
       var head = group(n) + " = " + factor_text(factor(n))
       if is_prime(n) {
         head = head + " (простое)"
       }
-      var top = lim
-      if n < top {
-        top = n
+      var top = isqrt(n)
+      if top > lim {
+        top = lim
       }
-      var lines = [head, "Сравнил углы 360°/p всех простых до " + group(top) + " (их " + group(compared) + ") с углами " + group(n) +
-        " точек (их " + group(n / 2) + "). Совпавших углов: " + group(len(found)) + "."]
-      if rest == 1 {
-        lines.push("Сравнение нашло всё разложение.")
-      } else if is_prime(rest) {
-        lines.push("Остаток " + group(rest) + ": его множители больше " + group(lim) + ", в списке простых их нет; остаток — простое число.")
+      var way = "С начала (от 2 вверх)"
+      if down {
+        way = "С конца (от " + group(top) + " вниз)"
+      }
+      var lines = [head, way + ", со сжатием: проверок углов " + group(sr.checks) + " из " + group(sr.full) +
+        " (все простые до √" + group(n) + " = " + group(top) + ")."]
+      for t in sr.steps {
+        lines.push(t)
+      }
+      var all = sort_hits(sr.hits)
+      let r = sr.rest
+      if r == 1 {
+        lines.push("Остатка нет — всё разложение нашли углы.")
+      } else if isqrt(r) <= lim {
+        lines.push("Остаток " + group(r) + " — простое: до его границы √ = " + group(isqrt(r)) + " совпадений нет.")
+        all.push(Hit(p: r, e: 1, how: "остаток — простое"))
       } else {
-        lines.push("Остаток " + group(rest) + ": его множители больше " + group(lim) + ", в списке простых их нет; разложил его другим способом (ρ Полларда): " + factor_text(factor(rest)) + ".")
+        var other = ": остаток — простое."
+        if not is_prime(r) {
+          other = " (ρ Полларда): " + factor_text(factor(r)) + "."
+        }
+        lines.push("Остаток " + group(r) + ": проверены простые только до " + group(lim) + ", а граница √ = " + group(isqrt(r)) +
+          "; другим способом" + other)
+        for h in rest_hits(r) {
+          all.push(h)
+        }
       }
       var rows: List[Text] = []
       var ps: List[Int] = []
@@ -674,7 +721,11 @@ fn factors_answer(raw_n: Text, raw_lim: Text) -> WebAnswer
         ps.push(all[i].p)
         i = i + 1
       }
-      return web_json(200, "{\"n\":" + jstr(show(n)) + ",\"lines\":" + jtexts(lines) + ",\"rows\":[" + join(rows, ",") +
+      var dj = "false"
+      if down {
+        dj = "true"
+      }
+      return web_json(200, "{\"n\":" + jstr(show(n)) + ",\"down\":" + dj + ",\"lines\":" + jtexts(lines) + ",\"rows\":[" + join(rows, ",") +
         "],\"svg\":" + jstr(factors_svg(n, ps)) + "}")
     }
   }
@@ -880,7 +931,7 @@ fn handle(r: WebReq, s: Site, now: Int, page: Text) -> Step
   ex handle(web_req_get("/api/check?n=97"), empty_site(1), 0, "P") == Step(ans: check_answer(web_req_get("/api/check?n=97")), site: empty_site(1))
   ex handle(web_req_get("/api/rays?p=7"), empty_site(1), 0, "P") == Step(ans: rays_answer("7"), site: empty_site(1))
   ex handle(web_req_get("/api/angles?n=7&k=2"), empty_site(1), 0, "P") == Step(ans: angles_answer("7", "2", ""), site: empty_site(1))
-  ex handle(web_req_get("/api/factors?n=30&upto=100"), empty_site(1), 0, "P") == Step(ans: factors_answer("30", "100"), site: empty_site(1))
+  ex handle(web_req_get("/api/factors?n=30&upto=100&order=down"), empty_site(1), 0, "P") == Step(ans: factors_answer("30", "100", "down"), site: empty_site(1))
   ex handle(web_req_get("/api/start?from=1&to=100"), empty_site(5), 9, "P") == start_job(empty_site(5), web_req_get("/api/start?from=1&to=100"), 9)
   ex handle(web_req_get("/api/job?id=3"), empty_site(5), 9, "P") == Step(ans: jerr("Такого задания нет (прошёл час или сервер перезапускали)."), site: empty_site(5))
   ex handle(web_req_get("/api/job?id=3"), Site(jobs: [Job(id: 3, run: new_run(1, 9, 0), seen: 0)], next_id: 4), 9, "P") == Step(ans: web_json(200, job_json(Job(id: 3, run: new_run(1, 9, 0), seen: 9))), site: Site(jobs: [Job(id: 3, run: new_run(1, 9, 0), seen: 9)], next_id: 4))
@@ -894,7 +945,7 @@ fn handle(r: WebReq, s: Site, now: Int, page: Text) -> Step
     "/api/check" => { return same with { ans: check_answer(r) } }
     "/api/rays" => { return same with { ans: rays_answer(or_else(web_param(r, "p"), "")) } }
     "/api/angles" => { return same with { ans: angles_answer(or_else(web_param(r, "n"), ""), or_else(web_param(r, "k"), "1"), or_else(web_param(r, "from"), "")) } }
-    "/api/factors" => { return same with { ans: factors_answer(or_else(web_param(r, "n"), ""), or_else(web_param(r, "upto"), "")) } }
+    "/api/factors" => { return same with { ans: factors_answer(or_else(web_param(r, "n"), ""), or_else(web_param(r, "upto"), ""), or_else(web_param(r, "order"), "")) } }
     "/api/start" => { return start_job(s, r, now) }
     "/api/job", "/api/stop" => {
       match find_job(s, job_id(r)) {
