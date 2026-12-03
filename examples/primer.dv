@@ -1,0 +1,947 @@
+// Primer — простые числа: все подряд в диапазоне, проверка одного числа, соседние простые.
+// Окно в браузере (`ui`). Числа — Int Довода: до 9 223 372 036 854 775 807 (2^63 − 1).
+// Run:    dovod run examples/primer.dv
+// Build:  dovod build examples/primer.dv --target win64   -> one .exe
+//
+// Range: a segmented sieve of Eratosthenes. First every prime up to the root of the upper end
+//   (at most 10^7, because the range ends at 10^14), then the range in pieces of 2^20 numbers:
+//   in each piece the multiples of those primes are crossed out, what is left is prime.
+//   One piece per look at the window, so «Стоп» answers at once.
+// One number: Miller–Rabin with the 12 bases 2..37 — exact (not «probably») for every n < 3.3·10^24,
+//   so for every Int. Factors: trial division up to 1000, then Pollard's rho for what is left.
+use ui
+use files
+
+const seg_len: Int = 1048576                 // numbers sieved per step
+const range_max: Int = 100000000000000       // 10^14: the sieve keeps every prime up to the root (10^7)
+const keep_first: Int = 1000                 // primes shown from the start of a range
+const keep_last: Int = 20                    // primes shown from its end
+const int_max: Int = 9223372036854775807
+const top_prime: Int = 9223372036854775783   // the largest prime below 2^63
+
+// ---------- arithmetic ----------
+
+fn isqrt(n: Int) -> Int
+  need n >= 0
+  give out >= 0
+  ex isqrt(0) == 0
+  ex isqrt(1) == 1
+  ex isqrt(15) == 3
+  ex isqrt(16) == 4
+  ex isqrt(99980001) == 9999
+  ex isqrt(9223372036854775807) == 3037000499
+  ex isqrt(9223372030926249000) == 3037000498
+{
+  var r = trunc(sqrt(float(n))) + 1          // a Float root is off by less than 1: start above, step down
+  while r > 0 and r > n / r {
+    r = r - 1
+  }
+  return r
+}
+
+fn gcd(a: Int, b: Int) -> Int
+  need a >= 0 and b >= 0
+  ex gcd(12, 18) == 6
+  ex gcd(7, 0) == 7
+  ex gcd(0, 5) == 5
+  ex gcd(17, 5) == 1
+{
+  var x = a
+  var y = b
+  while y != 0 {
+    let t = x % y
+    x = y
+    y = t
+  }
+  return x
+}
+
+// (a + b) mod m without ever going past 2^63
+fn addmod(a: Int, b: Int, m: Int) -> Int
+  need m > 0 and a >= 0 and a < m and b >= 0 and b < m
+  give out >= 0 and out < m
+  ex addmod(3, 4, 5) == 2
+  ex addmod(1, 2, 5) == 3
+  ex addmod(9223372036854775782, 9223372036854775782, 9223372036854775783) == 9223372036854775781
+{
+  if a >= m - b {
+    return a - (m - b)
+  }
+  return a + b
+}
+
+// (a * b) mod m: directly when the product fits in Int, else by doubling
+fn mulmod(a: Int, b: Int, m: Int) -> Int
+  need m > 0 and a >= 0 and b >= 0
+  ex mulmod(7, 8, 10) == 6
+  ex mulmod(3037000499, 3037000499, 1000000007) == 362645239
+  ex mulmod(9223372036854775782, 2, 9223372036854775783) == 9223372036854775781
+  ex mulmod(9223372036854775782, 9223372036854775782, 9223372036854775783) == 1
+{
+  let x0 = a % m
+  let y0 = b % m
+  if x0 == 0 or y0 <= int_max / x0 {
+    return x0 * y0 % m
+  }
+  var r = 0
+  var x = x0
+  var y = y0
+  while y > 0 {
+    if y % 2 == 1 {
+      r = addmod(r, x, m)
+    }
+    x = addmod(x, x, m)
+    y = y / 2
+  }
+  return r
+}
+
+fn powmod(b: Int, e: Int, m: Int) -> Int
+  need m > 0 and b >= 0 and e >= 0
+  ex powmod(2, 10, 1000) == 24
+  ex powmod(3, 0, 7) == 1
+  ex powmod(5, 3, 1) == 0
+  ex powmod(2, 9223372036854775782, 9223372036854775783) == 1
+{
+  var r = 1 % m
+  var x = b % m
+  var k = e
+  while k > 0 {
+    if k % 2 == 1 {
+      r = mulmod(r, x, m)
+    }
+    x = mulmod(x, x, m)
+    k = k / 2
+  }
+  return r
+}
+
+fn is_prime(n: Int) -> Bool
+  ex is_prime(-7) == false
+  ex is_prime(1) == false
+  ex is_prime(2) == true
+  ex is_prime(37) == true
+  ex is_prime(41) == true
+  ex is_prime(91) == false
+  ex is_prime(561) == false
+  ex is_prime(1000000007) == true
+  ex is_prime(3215031751) == false
+  ex is_prime(2305843009213693951) == true
+  ex is_prime(9223372036854775783) == true
+  ex is_prime(9223372036854775807) == false
+{
+  if n < 2 {
+    return false
+  }
+  let bases = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37]
+  for p in bases {
+    if n % p == 0 {
+      return n == p
+    }
+  }
+  var d = n - 1
+  var s = 0
+  while d % 2 == 0 {
+    d = d / 2
+    s = s + 1
+  }
+  for a in bases {
+    var x = powmod(a, d, n)
+    if x == 1 or x == n - 1 {
+      continue
+    }
+    var witness = true
+    for _r in 1..s {
+      x = mulmod(x, x, n)
+      if x == n - 1 {
+        witness = false
+        break
+      }
+    }
+    if witness {
+      return false
+    }
+  }
+  return true
+}
+
+// Pollard's rho, Floyd's cycle: a divisor of n, or n itself when this c failed
+fn rho(n: Int, c: Int) -> Int
+  need n > 3 and c > 0 and c < n
+  ex rho(8051, 1) == 97
+  ex rho(10403, 1) == 101
+{
+  var x = 2
+  var y = 2
+  var d = 1
+  while d == 1 {
+    x = addmod(mulmod(x, x, n), c, n)
+    y = addmod(mulmod(y, y, n), c, n)
+    y = addmod(mulmod(y, y, n), c, n)
+    d = gcd(abs(x - y), n)
+  }
+  return d
+}
+
+fn factor(n: Int) -> List[Int]
+  need n >= 2
+  ex factor(2) == [2]
+  ex factor(12) == [2, 2, 3]
+  ex factor(97) == [97]
+  ex factor(1000000) == [2, 2, 2, 2, 2, 2, 5, 5, 5, 5, 5, 5]
+  ex factor(9223372036854775807) == [7, 7, 73, 127, 337, 92737, 649657]
+  ex factor(1000000016000000063) == [1000000007, 1000000009]
+  ex factor(1000000014000000049) == [1000000007, 1000000007]
+{
+  var out: List[Int] = []
+  var rest = n
+  var p = 2
+  while p < 1000 and p <= rest / p {
+    while rest % p == 0 {
+      out.push(p)
+      rest = rest / p
+    }
+    p = p + 1
+  }
+  var todo: List[Int] = []
+  if rest > 1 {
+    todo.push(rest)
+  }
+  while len(todo) > 0 {
+    let x = todo[len(todo) - 1]
+    todo.pop()
+    if is_prime(x) {
+      out.push(x)
+    } else {
+      var c = 1
+      var d = x
+      while d == x {
+        d = rho(x, c)
+        c = c + 1
+      }
+      todo.push(d)
+      todo.push(x / d)
+    }
+  }
+  return sort(out)
+}
+
+fn next_prime(n: Int) -> Int
+  need n < top_prime
+  ex next_prime(-5) == 2
+  ex next_prime(2) == 3
+  ex next_prime(13) == 17
+  ex next_prime(1000000000000) == 1000000000039
+  ex next_prime(2305843009213693951) == 2305843009213693967
+{
+  var k = max(n + 1, 2)
+  while not is_prime(k) {
+    k = k + 1
+  }
+  return k
+}
+
+fn prev_prime(n: Int) -> Opt[Int]
+  ex prev_prime(2) == none
+  ex prev_prime(3) == some(2)
+  ex prev_prime(17) == some(13)
+  ex prev_prime(1000000000000) == some(999999999989)
+  ex prev_prime(9223372036854775807) == some(9223372036854775783)
+{
+  var k = n - 1
+  while k >= 2 {
+    if is_prime(k) {
+      return some(k)
+    }
+    k = k - 1
+  }
+  return none
+}
+
+// ---------- the sieve ----------
+
+// every prime up to n
+fn small_primes(n: Int) -> List[Int]
+  need n >= 0 and n <= 100000000
+  ex small_primes(0) == []
+  ex small_primes(2) == [2]
+  ex small_primes(30) == [2, 3, 5, 7, 11, 13, 17, 19, 23, 29]
+  ex len(small_primes(1000)) == 168
+{
+  var comp: List[Bool] = []
+  for _i in 0..n + 1 {
+    comp.push(false)
+  }
+  var out: List[Int] = []
+  var i = 2
+  while i <= n {
+    if not comp[i] {
+      out.push(i)
+      if i <= n / i {
+        var j = i * i
+        while j <= n {
+          comp[j] = true
+          j = j + i
+        }
+      }
+    }
+    i = i + 1
+  }
+  return out
+}
+
+// primes in [lo, hi); `ps` must hold every prime up to the root of hi - 1
+fn sieve_seg(lo: Int, hi: Int, ps: List[Int]) -> List[Int]
+  need lo >= 0 and hi >= lo and hi - lo <= 16777216
+  ex sieve_seg(0, 30, [2, 3, 5]) == [2, 3, 5, 7, 11, 13, 17, 19, 23, 29]
+  ex sieve_seg(100, 130, [2, 3, 5, 7, 11]) == [101, 103, 107, 109, 113, 127]
+  ex sieve_seg(24, 29, [2, 3, 5]) == []
+  ex sieve_seg(1, 4, [2]) == [2, 3]
+  ex sieve_seg(5, 5, [2]) == []
+{
+  let n = hi - lo
+  var comp: List[Bool] = []
+  for _i in 0..n {
+    comp.push(false)
+  }
+  for p in ps {
+    if p > (hi - 1) / p {
+      break
+    }
+    var j = max(p * p, (lo + p - 1) / p * p)
+    while j < hi {
+      comp[j - lo] = true
+      j = j + p
+    }
+  }
+  var out: List[Int] = []
+  for k in 0..n {
+    if not comp[k] and lo + k >= 2 {
+      out.push(lo + k)
+    }
+  }
+  return out
+}
+
+// ---------- numbers as text ----------
+
+// 1234567 -> "1 234 567"
+fn group(n: Int) -> Text
+  ex group(0) == "0"
+  ex group(999) == "999"
+  ex group(1000) == "1 000"
+  ex group(-1234567) == "-1 234 567"
+  ex group(100000000000000) == "100 000 000 000 000"
+  ex group(-9223372036854775807 - 1) == "-9 223 372 036 854 775 808"
+{
+  var digits = show(n)
+  if n < 0 {
+    digits = slice(digits, 1, len(digits))
+  }
+  var out = ""
+  let k = len(digits)
+  for i in 0..k {
+    if i > 0 and (k - i) % 3 == 0 {
+      out = out + " "
+    }
+    out = out + slice(digits, i, i + 1)
+  }
+  if n < 0 {
+    return "-" + out
+  }
+  return out
+}
+
+// b^e, none if it does not fit in Int
+fn pow_fit(b: Int, e: Int) -> Opt[Int]
+  need b >= 0 and e >= 0
+  ex pow_fit(10, 12) == some(1000000000000)
+  ex pow_fit(2, 62) == some(4611686018427387904)
+  ex pow_fit(2, 63) == none
+  ex pow_fit(1, 1000) == some(1)
+  ex pow_fit(0, 0) == some(1)
+  ex pow_fit(0, 5) == some(0)
+{
+  if e == 0 {
+    return some(1)
+  }
+  if b <= 1 {
+    return some(b)
+  }
+  var r = 1
+  for _i in 0..e {
+    if r > int_max / b {
+      return none
+    }
+    r = r * b
+  }
+  return some(r)
+}
+
+// a whole number: "123", "1e9", "10^12", "2^61" (no fractions)
+fn parse_term(t: Text) -> Opt[Int]
+  ex parse_term("123") == some(123)
+  ex parse_term("1e9") == some(1000000000)
+  ex parse_term("3E2") == some(300)
+  ex parse_term("2^61") == some(2305843009213693952)
+  ex parse_term("2^64") == none
+  ex parse_term("abc") == none
+  ex parse_term("-4") == none
+  ex parse_term("x^2") == none
+  ex parse_term("2^x") == none
+  ex parse_term("-2^3") == none
+  ex parse_term("1e19") == none
+  ex parse_term("99e17") == none
+{
+  for sep in ["^", "e", "E"] {
+    match find(t, sep) {
+      some(i) => {
+        let a = parse_int(slice(t, 0, i))
+        let b = parse_int(slice(t, i + 1, len(t)))
+        match a {
+          none => { return none }
+          some(x) => {
+            match b {
+              none => { return none }
+              some(y) => {
+                if x < 0 or y < 0 or y > 100000 {
+                  return none
+                }
+                if sep == "^" {
+                  return pow_fit(x, y)
+                }
+                match pow_fit(10, y) {
+                  none => { return none }
+                  some(z) => {
+                    if x > 0 and z > int_max / x {
+                      return none
+                    }
+                    return some(x * z)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      none => { }
+    }
+  }
+  match parse_int(t) {
+    some(x) => {
+      if x < 0 {
+        return none
+      }
+      return some(x)
+    }
+    none => { return none }
+  }
+}
+
+// a number as typed: spaces and _ ignored, one optional "+ k" or "- k" at the end: "2^61-1", "10^12 + 39"
+fn parse_num(raw: Text) -> Opt[Int]
+  ex parse_num(" 1 000 000 ") == some(1000000)
+  ex parse_num("1_000") == some(1000)
+  ex parse_num("2^61-1") == some(2305843009213693951)
+  ex parse_num("10^12 + 39") == some(1000000000039)
+  ex parse_num("2^63-1") == none
+  ex parse_num("5-9") == none
+  ex parse_num("") == none
+  ex parse_num("5+x") == none
+  ex parse_num("x+5") == none
+  ex parse_num("2^62+2^62") == none
+{
+  let t = replace(replace(trim(raw), " ", ""), "_", "")
+  if t == "" {
+    return none
+  }
+  var cut = -1
+  var sign = 0
+  var i = len(t) - 1
+  while i > 0 {
+    let c = byte(t, i)
+    if c == '+' or c == '-' {
+      cut = i
+      if c == '+' {
+        sign = 1
+      } else {
+        sign = -1
+      }
+      break
+    }
+    i = i - 1
+  }
+  if cut < 0 {
+    return parse_term(t)
+  }
+  match parse_term(slice(t, 0, cut)) {
+    none => { return none }
+    some(a) => {
+      match parse_term(slice(t, cut + 1, len(t))) {
+        none => { return none }
+        some(b) => {
+          if sign > 0 {
+            if a > int_max - b {
+              return none
+            }
+            return some(a + b)
+          }
+          if b > a {
+            return none
+          }
+          return some(a - b)
+        }
+      }
+    }
+  }
+}
+
+// [2, 2, 3] -> "2^2 × 3"
+fn factor_text(fs: List[Int]) -> Text
+  ex factor_text([2, 2, 3]) == "2^2 × 3"
+  ex factor_text([7]) == "7"
+  ex factor_text([3, 5, 5, 5]) == "3 × 5^3"
+{
+  var parts: List[Text] = []
+  var i = 0
+  while i < len(fs) {
+    var j = i
+    while j < len(fs) and fs[j] == fs[i] {
+      j = j + 1
+    }
+    var t = group(fs[i])
+    if j - i > 1 {
+      t = t + "^" + show(j - i)
+    }
+    parts.push(t)
+    i = j
+  }
+  return join(parts, " × ")
+}
+
+fn ints_text(xs: List[Int]) -> Text
+  ex ints_text([2, 3, 1009]) == "2, 3, 1 009"     // a no-break space: a number never splits across lines
+  ex ints_text([]) == ""
+{
+  var parts: List[Text] = []
+  for x in xs {
+    parts.push(replace(group(x), " ", " "))
+  }
+  return join(parts, ", ")
+}
+
+// one prime per line, for the file
+fn lines_of(xs: List[Int]) -> Text
+  ex lines_of([2, 3]) == "2\n3\n"
+  ex lines_of([]) == ""
+{
+  var parts: List[Text] = []
+  for x in xs {
+    parts.push(show(x) + "\n")
+  }
+  return join(parts, "")
+}
+
+// ms -> "34 мс" / "1.5 с" / "2 мин 05 с"
+fn dur(ms: Int) -> Text
+  ex dur(0) == "0 мс"
+  ex dur(999) == "999 мс"
+  ex dur(1000) == "1.0 с"
+  ex dur(1540) == "1.5 с"
+  ex dur(125000) == "2 мин 05 с"
+{
+  if ms < 1000 {
+    return show(ms) + " мс"
+  }
+  if ms < 60000 {
+    return show(ms / 1000) + "." + show(ms % 1000 / 100) + " с"
+  }
+  let s = ms / 1000
+  var sec = show(s % 60)
+  if s % 60 < 10 {
+    sec = "0" + sec
+  }
+  return show(s / 60) + " мин " + sec + " с"
+}
+
+// ---------- one number ----------
+
+fn about(n: Int) -> List[Text]
+  need n >= 0
+  ex about(1) == ["1 — ни простое, ни составное: простые начинаются с 2."]
+  ex about(97) == ["97 — ПРОСТОЕ.", "Соседние простые: 89 и 101."]
+  ex about(100) == ["100 — составное: 2^2 × 5^2.", "Соседние простые: 97 и 101."]
+  ex about(2) == ["2 — ПРОСТОЕ.", "Следующее простое: 3."]
+  ex about(9223372036854775807) == ["9 223 372 036 854 775 807 — составное: 7^2 × 73 × 127 × 337 × 92 737 × 649 657.", "Предыдущее простое: 9 223 372 036 854 775 783."]
+{
+  if n < 2 {
+    return [group(n) + " — ни простое, ни составное: простые начинаются с 2."]
+  }
+  var out: List[Text] = []
+  if is_prime(n) {
+    out.push(group(n) + " — ПРОСТОЕ.")
+  } else {
+    out.push(group(n) + " — составное: " + factor_text(factor(n)) + ".")
+  }
+  let before = prev_prime(n)
+  if n >= top_prime {
+    out.push("Предыдущее простое: " + group(or_else(before, 2)) + ".")
+    return out
+  }
+  let after = next_prime(n)
+  match before {
+    some(b) => { out.push("Соседние простые: " + group(b) + " и " + group(after) + ".") }
+    none => { out.push("Следующее простое: " + group(after) + ".") }
+  }
+  return out
+}
+
+// ---------- the range run ----------
+
+record Run {
+  lo: Int, hi: Int, at: Int,          // the range [lo, hi]; every number below `at` is done
+  count: Int, first: List[Int], last: List[Int],
+  prev: Int, gap: Int, gap_at: Int, twins: Int,
+  started: Int, ms: Int, file: Text, running: Bool, stopped: Bool
+}
+
+fn new_run(lo: Int, hi: Int, now: Int) -> Run
+  ex new_run(1, 10, 5) == Run(lo: 1, hi: 10, at: 1, count: 0, first: [], last: [], prev: 0, gap: 0, gap_at: 0, twins: 0, started: 5, ms: 0, file: "", running: true, stopped: false)
+{
+  return Run(lo: lo, hi: hi, at: lo, count: 0, first: [], last: [], prev: 0, gap: 0, gap_at: 0, twins: 0,
+    started: now, ms: 0, file: "", running: true, stopped: false)
+}
+
+// the primes of one piece [r.at, upto) arrive: count them, keep the ends, track gaps and twins
+fn absorb(r: Run, found: List[Int], upto: Int, now: Int) -> Run
+  ex absorb(new_run(0, 30, 0), [2, 3, 5, 7, 11, 13], 14, 40) == new_run(0, 30, 0) with { at: 14, count: 6, first: [2, 3, 5, 7, 11, 13], last: [2, 3, 5, 7, 11, 13], prev: 13, gap: 4, gap_at: 7, twins: 3, ms: 40 }
+  ex absorb(new_run(0, 13, 0), [2, 3, 5, 7, 11, 13], 14, 40) == new_run(0, 13, 0) with { at: 14, count: 6, first: [2, 3, 5, 7, 11, 13], last: [2, 3, 5, 7, 11, 13], prev: 13, gap: 4, gap_at: 7, twins: 3, ms: 40, running: false }
+  ex absorb(new_run(0, 200, 0), sieve_seg(0, 100, [2, 3, 5, 7]), 100, 1).last == [13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97]
+  ex absorb(new_run(0, 30, 0) with { prev: 13, count: 6 }, [17], 18, 1) == new_run(0, 30, 0) with { at: 18, count: 7, first: [17], last: [17], prev: 17, gap: 4, gap_at: 13, ms: 1 }
+{
+  var count = r.count
+  var first = r.first
+  var last = r.last
+  var prev = r.prev
+  var gap = r.gap
+  var gap_at = r.gap_at
+  var twins = r.twins
+  for p in found {
+    count = count + 1
+    if len(first) < keep_first {
+      first.push(p)
+    }
+    last.push(p)
+    if prev > 0 {
+      let g = p - prev
+      if g > gap {
+        gap = g
+        gap_at = prev
+      }
+      if g == 2 {
+        twins = twins + 1
+      }
+    }
+    prev = p
+  }
+  if len(last) > keep_last {
+    last = slice(last, len(last) - keep_last, len(last))
+  }
+  return r with { at: upto, count: count, first: first, last: last, prev: prev, gap: gap, gap_at: gap_at,
+    twins: twins, ms: now - r.started, running: upto <= r.hi }
+}
+
+// the next piece: [r.at, piece_end(r))
+fn piece_end(r: Run) -> Int
+  ex piece_end(new_run(0, 10, 0)) == 11
+  ex piece_end(new_run(0, 100000000, 0)) == 1048576
+{
+  return min(r.at + seg_len, r.hi + 1)
+}
+
+// ---------- the window ----------
+
+record Model { from: Text, to: Text, save: Bool, run: Opt[Run], num: Text, answer: List[Text], msg: Text, want: Text }
+
+fn start() -> Model
+  ex start().from == "1"
+  ex start().run == none
+{
+  return Model(from: "1", to: "1000", save: false, run: none, num: "2^61-1", answer: [], msg: "", want: "")
+}
+
+fn running(m: Model) -> Bool
+  ex running(start()) == false
+  ex running(start() with { run: some(new_run(1, 10, 0)) }) == true
+{
+  match m.run {
+    some(r) => { return r.running }
+    none => { return false }
+  }
+}
+
+// «Найти» pressed: check the range, start a run (the shell prepares the small primes: want "start")
+fn go(m: Model, now: Int) -> Model
+  ex go(start(), 7) == start() with { run: some(new_run(1, 1000, 7)), want: "start" }
+  ex go(start() with { from: "x" }, 7) == start() with { from: "x", msg: "«От» — не число. Можно писать 1000000, 1e9, 10^12, 2^40+15." }
+  ex go(start() with { to: "x" }, 7) == start() with { to: "x", msg: "«До» — не число. Можно писать 1000000, 1e9, 10^12, 2^40+15." }
+  ex go(start() with { from: "50", to: "10" }, 7) == start() with { from: "50", to: "10", msg: "«От» больше, чем «до»." }
+  ex go(start() with { to: "10^15" }, 7) == start() with { to: "10^15", msg: "Перебор диапазоном — до 100 000 000 000 000 (10^14). Отдельные числа больше проверяй ниже, до 2^63." }
+{
+  let hint = "Можно писать 1000000, 1e9, 10^12, 2^40+15."
+  match parse_num(m.from) {
+    none => { return m with { msg: "«От» — не число. " + hint } }
+    some(lo) => {
+      match parse_num(m.to) {
+        none => { return m with { msg: "«До» — не число. " + hint } }
+        some(hi) => {
+          if hi > range_max {
+            return m with { msg: "Перебор диапазоном — до " + group(range_max) + " (10^14). Отдельные числа больше проверяй ниже, до 2^63." }
+          }
+          if lo > hi {
+            return m with { msg: "«От» больше, чем «до»." }
+          }
+          return m with { run: some(new_run(lo, hi, now)), want: "start", msg: "" }
+        }
+      }
+    }
+  }
+}
+
+fn ask(m: Model) -> Model
+  ex ask(start() with { num: "97" }) == start() with { num: "97", answer: ["97 — ПРОСТОЕ.", "Соседние простые: 89 и 101."] }
+  ex ask(start() with { num: "-3" }) == start() with { num: "-3", answer: ["Нужно целое число от 0 до 9 223 372 036 854 775 807 (2^63 − 1). Можно 10^12+39, 2^61-1."] }
+{
+  match parse_num(m.num) {
+    none => { return m with { answer: ["Нужно целое число от 0 до " + group(int_max) + " (2^63 − 1). Можно 10^12+39, 2^61-1."] } }
+    some(n) => { return m with { answer: about(n) } }
+  }
+}
+
+fn stop(m: Model) -> Model
+  ex stop(start()) == start()
+  ex stop(start() with { run: some(new_run(1, 10, 0)) }) == start() with { run: some(new_run(1, 10, 0) with { running: false, stopped: true }) }
+{
+  match m.run {
+    some(r) => { return m with { run: some(r with { running: false, stopped: r.running }) } }
+    none => { return m }
+  }
+}
+
+fn preset(m: Model, k: Int) -> Model
+  ex preset(start(), 2) == start() with { from: "1", to: "1000000" }
+  ex preset(start(), 4) == start() with { from: "10^12", to: "10^12+1000" }
+  ex preset(start(), 9) == start()
+  ex preset(start(), 1) == start() with { from: "1", to: "1000" }
+  ex preset(start(), 3) == start() with { from: "1", to: "10^9" }
+{
+  match k {
+    1 => { return m with { from: "1", to: "1000" } }
+    2 => { return m with { from: "1", to: "1000000" } }
+    3 => { return m with { from: "1", to: "10^9" } }
+    4 => { return m with { from: "10^12", to: "10^12+1000" } }
+    else => { return m }
+  }
+}
+
+fn update(m: Model, ev: UiEv, now: Int) -> Model
+  ex update(start(), UiChange(id: "to", arg: 0, value: "50"), 0) == start() with { to: "50" }
+  ex update(start(), UiChange(id: "save", arg: 0, value: "true"), 0) == start() with { save: true }
+  ex update(start(), UiChange(id: "num", arg: 0, value: "9"), 0) == start() with { num: "9" }
+  ex update(start(), UiChange(id: "from", arg: 0, value: "3"), 0) == start() with { from: "3" }
+  ex update(start(), UiClick(id: "go", arg: 0), 3) == go(start(), 3)
+  ex update(start() with { run: some(new_run(1, 10, 0)) }, UiClick(id: "go", arg: 0), 3) == start() with { run: some(new_run(1, 10, 0)) }
+  ex update(start(), UiClick(id: "check", arg: 0), 0) == ask(start())
+  ex update(start(), UiClick(id: "preset", arg: 2), 0) == preset(start(), 2)
+  ex update(start() with { run: some(new_run(1, 10, 0)) }, UiClick(id: "stop", arg: 0), 0) == stop(start() with { run: some(new_run(1, 10, 0)) })
+  ex update(start(), UiTick, 0) == start()
+  ex update(start(), UiChange(id: "zzz", arg: 0, value: "1"), 0) == start()
+  ex update(start(), UiClick(id: "zzz", arg: 0), 0) == start()
+{
+  match ev {
+    UiChange(id, value) => {
+      match id {
+        "from" => { return m with { from: value } }
+        "to" => { return m with { to: value } }
+        "save" => { return m with { save: value == "true" } }
+        "num" => { return m with { num: value } }
+        else => { return m }
+      }
+    }
+    UiClick(id, arg) => {
+      match id {
+        "go" => {
+          if running(m) {
+            return m
+          }
+          return go(m, now)
+        }
+        "stop" => { return stop(m) }
+        "check" => { return ask(m) }
+        "preset" => { return preset(m, arg) }
+        else => { return m }
+      }
+    }
+    UiTick, UiOpened, UiClosed => { return m }
+  }
+}
+
+fn run_box(r: Run) -> UiNode
+  need r.lo >= 0 and r.lo <= r.hi and r.hi <= range_max and r.at >= r.lo and r.at <= r.hi + 1
+  ex run_box(new_run(1, 10, 0) with { at: 11, count: 4, first: [2, 3, 5, 7], last: [2, 3, 5, 7], prev: 7, gap: 2, gap_at: 3, twins: 2, ms: 1500, running: false }) == UiBox(title: "Результат", kids: [UiText(text: "Готово: от 1 до 10 за 1.5 с."), UiProgress(value: 10, total: 10), UiTable(head: ["", ""], rows: [UiRow(kids: [UiText(text: "Простых найдено"), UiText(text: "4")]), UiRow(kids: [UiText(text: "Пар-близнецов (p и p+2)"), UiText(text: "2")]), UiRow(kids: [UiText(text: "Самый большой промежуток"), UiText(text: "2: от 3 до 5")]), UiRow(kids: [UiText(text: "Скорость"), UiText(text: "6 чисел в секунду")])]), UiBox(title: "Простые", kids: [UiText(text: "2, 3, 5, 7")])])
+  ex run_box(new_run(1, 10, 0) with { at: 5, ms: 200 }) != run_box(new_run(1, 10, 0) with { at: 5, ms: 200, running: false, stopped: true })
+  ex run_box(new_run(1, 10, 0) with { count: 1001 }) != run_box(new_run(1, 10, 0) with { count: 1000 })
+  ex run_box(new_run(1, 10, 0) with { file: "p.txt" }) != run_box(new_run(1, 10, 0))
+{
+  let total = r.hi + 1 - r.lo
+  let done = r.at - r.lo
+  let ms = max(r.ms, 0)
+  var state = "Готово: от " + group(r.lo) + " до " + group(r.hi) + " за " + dur(ms) + "."
+  if r.running {
+    state = "Считаю… " + group(done) + " из " + group(total) + " чисел, " + dur(ms)
+  } else if r.stopped {
+    state = "Остановлено на " + group(r.at) + " (от " + group(r.lo) + "), " + dur(ms) + "."
+  }
+  var kids: List[UiNode] = [UiText(text: state), UiProgress(value: done, total: max(total, 1))]
+  var rows: List[UiNode] = [UiRow(kids: [UiText(text: "Простых найдено"), UiText(text: group(r.count))]),
+    UiRow(kids: [UiText(text: "Пар-близнецов (p и p+2)"), UiText(text: group(r.twins))])]
+  if r.gap > 0 {
+    rows.push(UiRow(kids: [UiText(text: "Самый большой промежуток"), UiText(text: group(r.gap) + ": от " + group(r.gap_at) + " до " + group(r.gap_at + r.gap))]))
+  }
+  if ms > 0 and done > 0 {
+    rows.push(UiRow(kids: [UiText(text: "Скорость"), UiText(text: group(done * 1000 / ms) + " чисел в секунду")]))
+  }
+  kids.push(UiTable(head: ["", ""], rows: rows))
+  if r.file != "" {
+    kids.push(UiText(text: "Все найденные записаны в файл " + r.file + " (по одному в строке, рядом с программой)."))
+  }
+  if r.count <= keep_first {
+    if r.count > 0 {
+      kids.push(UiBox(title: "Простые", kids: [UiText(text: ints_text(r.first))]))
+    }
+  } else {
+    kids.push(UiBox(title: "Первые " + show(keep_first), kids: [UiText(text: ints_text(r.first))]))
+    kids.push(UiBox(title: "Последние " + show(keep_last), kids: [UiText(text: ints_text(r.last))]))
+  }
+  return UiBox(title: "Результат", kids: kids)
+}
+
+fn view(m: Model) -> UiNode
+  ex view(start()) != view(start() with { msg: "x" })
+  ex view(start()) != view(start() with { answer: ["x"] })
+  ex view(start()) != view(start() with { run: some(new_run(1, 10, 0)) })
+  ex view(start()) != view(start() with { save: true })
+{
+  var kids: List[UiNode] = [UiHeading(text: "Primer — простые числа")]
+  var range: List[UiNode] = [UiRow(kids: [UiText(text: "от"), UiInput(id: "from", arg: 0, value: m.from, hint: "1"),
+      UiText(text: "до"), UiInput(id: "to", arg: 0, value: m.to, hint: "10^9")])]
+  if running(m) {
+    range.push(UiButton(id: "stop", arg: 0, label: "Стоп"))
+  } else {
+    range.push(UiRow(kids: [UiButton(id: "go", arg: 0, label: "Найти все простые"),
+      UiCheck(id: "save", arg: 0, label: "записать в файл", on: m.save)]))
+    range.push(UiRow(kids: [UiText(text: "быстро:"), UiButton(id: "preset", arg: 1, label: "до 1000"),
+      UiButton(id: "preset", arg: 2, label: "до миллиона"), UiButton(id: "preset", arg: 3, label: "до миллиарда"),
+      UiButton(id: "preset", arg: 4, label: "после 10^12")]))
+  }
+  if m.msg != "" {
+    range.push(UiText(text: m.msg))
+  }
+  kids.push(UiBox(title: "Все простые в диапазоне (до 10^14)", kids: range))
+  match m.run {
+    some(r) => { kids.push(run_box(r)) }
+    none => { }
+  }
+  var one: List[UiNode] = [UiRow(kids: [UiInput(id: "num", arg: 0, value: m.num, hint: "2^61-1"),
+    UiButton(id: "check", arg: 0, label: "Проверить")])]
+  for t in m.answer {
+    one.push(UiText(text: t))
+  }
+  kids.push(UiBox(title: "Одно число (до 2^63 − 1): простое? на что делится? соседи?", kids: one))
+  kids.push(UiText(text: "Числа можно писать так: 1000000, 1 000 000, 1e9, 10^12+39, 2^61-1."))
+  return UiCol(kids: kids)
+}
+
+// ---------- the shell ----------
+
+fn free_name(lo: Int, hi: Int) -> Text uses fs_read {
+  let base = "primes_" + show(lo) + "-" + show(hi)
+  var name = base + ".txt"
+  var k = 2
+  while files_exists(name) {
+    name = base + "_" + show(k) + ".txt"
+    k = k + 1
+  }
+  return name
+}
+
+fn main() uses ui, clock, io, fs_read, fs_write {
+  match ui_listen(0, false) {
+    none => { trap("cannot open a port") }
+    some(port) => {
+      ui_window("Primer")
+      print("Primer: окно открыто в браузере. Если не открылось — открой http://127.0.0.1:" + show(port) + "/")
+      print("Не закрывай это чёрное окно, пока пользуешься программой.")
+    }
+  }
+  var m = start()
+  var ps: List[Int] = []
+  var shown_at = 0
+  ui_show(view(m))
+  while true {
+    var ev = UiTick
+    if running(m) {
+      ev = ui_next_now()
+    } else {
+      ev = ui_next()
+    }
+    if ev == UiClosed {
+      break
+    }
+    var redraw = not running(m)
+    if ev != UiTick {
+      m = update(m, ev, now_ms())
+      redraw = true
+    }
+    if m.want == "start" {
+      m = m with { want: "" }
+      match m.run {
+        some(r0) => {
+          ps = small_primes(isqrt(r0.hi))
+          if m.save {
+            m = m with { run: some(r0 with { file: free_name(r0.lo, r0.hi), started: now_ms() }) }
+          } else {
+            m = m with { run: some(r0 with { started: now_ms() }) }
+          }
+        }
+        none => { }
+      }
+    }
+    match m.run {
+      some(r) => {
+        if r.running {
+          let upto = piece_end(r)
+          let found = sieve_seg(r.at, upto, ps)
+          if r.file != "" {
+            if not files_append(r.file, lines_of(found)) {
+              m = m with { msg: "Не могу писать в файл " + r.file + " — запись выключена." }
+              m = m with { run: some(r with { file: "" }) }
+            }
+          }
+          match m.run {
+            some(r1) => { m = m with { run: some(absorb(r1, found, upto, now_ms())) } }
+            none => { }
+          }
+        }
+      }
+      none => { }
+    }
+    // while counting, the page is redrawn 3 times a second: a redraw replaces the buttons,
+    // and a click that lands between the press and the release of the old button is lost
+    let t = now_ms()
+    if redraw or not running(m) or t - shown_at >= 333 {
+      ui_show(view(m))
+      shown_at = t
+    }
+  }
+}

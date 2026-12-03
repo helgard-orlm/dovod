@@ -1,0 +1,19 @@
+// speed of the range sieve without the window: dovod run examples/primer_bench.dv
+use "primer.dv"
+
+fn main() uses io, clock {
+  for hi in [10000000, 100000000, 1000000000] {
+    let t0 = now_ms()
+    let ps = small_primes(isqrt(hi))
+    var r = new_run(1, hi, t0)
+    while r.running {
+      let upto = piece_end(r)
+      r = absorb(r, sieve_seg(r.at, upto, ps), upto, now_ms())
+    }
+    print("до " + group(hi) + ": " + group(r.count) + " простых, близнецов " + group(r.twins) + ", промежуток " + show(r.gap) + " после " + group(r.gap_at) + ", " + dur(now_ms() - t0))
+  }
+  let t1 = now_ms()
+  print(join(about(1000000016000000063), " ") + " — " + dur(now_ms() - t1))
+  let t2 = now_ms()
+  print(join(about(9223372036854775783), " ") + " — " + dur(now_ms() - t2))
+}
