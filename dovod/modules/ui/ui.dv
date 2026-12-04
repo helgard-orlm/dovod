@@ -22,6 +22,9 @@
 //   }
 //
 // One exe, no DLLs: the page is inside the program, which serves it on a local port.
+// Or no browser at all: `ui_window` opens the program's OWN window (a few MB of memory, plainer look, UiHtml
+// shown as a note) when the computer has no browser or under 4 GB of memory; DOVOD_UI=window|browser or
+// `dovod build --ui window|browser` decide instead. The program is the same either way.
 // `ui_listen(8080, true)` serves it to the local network instead (one shared screen for every visitor,
 // no password) — skip `ui_window` then. This is not a multi-user web site.
 // Every control has `id: Text` (what it is) and `arg: Int` (which one: a row number, 0 if there is one);
@@ -35,7 +38,7 @@
 module ui
 effect ui "show a window or page in a web browser and read what the user does there (opens a network port)"
 native "ui.h"
-  links "-lws2_32" on win64, win32
+  links "-lws2_32", "-lgdi32", "-luser32", "-lshell32", "-lmsimg32" on win64, win32
 
 enum UiNode {
   UiText(text: Text)

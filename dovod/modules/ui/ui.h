@@ -173,6 +173,28 @@ static void dv_ui_qpush(const char* p, int64_t n) {
     if (dv_ui_qn == DV_UI_Q) return;   // the program is not reading: drop the newest
     dv_ui_q[(dv_ui_qh + dv_ui_qn++) % DV_UI_Q] = dv_text_new(p, n);
 }
+#include "uiwin.h"
+// own window instead of the browser? DOVOD_UI=window|browser decides; else the build's choice
+// (`dovod build --ui window|browser`); else by itself: own window when there is no browser or little memory
+#ifndef DV_UI_DEFAULT
+#define DV_UI_DEFAULT 0
+#endif
+static int dv_ui_want_own(void) {
+    const char* m = getenv("DOVOD_UI");
+    if (m && !strcmp(m, "window")) return 1;
+    if (m && !strcmp(m, "browser")) return 0;
+    if (DV_UI_DEFAULT) return DV_UI_DEFAULT == 1;
+    unsigned long long ram = 0;
+#ifdef _WIN32
+    MEMORYSTATUSEX ms; ms.dwLength = sizeof ms; if (GlobalMemoryStatusEx(&ms)) ram = ms.ullTotalPhys;
+#else
+    long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page > 0) ram = (unsigned long long)pages * (unsigned long long)page;
+    if (system("for b in chromium chromium-browser google-chrome microsoft-edge brave-browser firefox firefox-esr; do "
+               "command -v $b >/dev/null 2>&1 && exit 0; done; exit 1") != 0) return 1;
+#endif
+    return ram && ram < 4ULL * 1024 * 1024 * 1024;
+}
 static void dv_ui_sendall(dv_sock s, const char* p, size_t n) {
     while (n > 0) { int k = (int)send(s, p, (int)(n > 1 << 20 ? 1 << 20 : n), DV_NOSIG); if (k <= 0) return; p += k; n -= (size_t)k; }
 }
@@ -229,6 +251,11 @@ static void dv_ui_handle(dv_ui_client* c) {   // a complete request is in c->buf
     dv_ui_reply(c->s, "404 Not Found", "text/plain", "not found", 9); dv_ui_drop(c);
 }
 static void dv_ui_pump(int timeout_ms) {
+    if (uw_on) {   // own window: its events first; the port (if any) still answers a browser
+        uw_pump(dv_ui_qn ? 0 : timeout_ms);
+        if (dv_ui_ls == DV_BADSOCK) return;
+        timeout_ms = 0;
+    }
     if (dv_ui_ls == DV_BADSOCK) {   // not listening: just wait, so a loop around ui_event does not spin
         if (timeout_ms > 0) {
 #ifdef _WIN32
@@ -312,7 +339,14 @@ static void dv_ui_window(dv_text title) {
     free(dv_ui_title); dv_ui_title = dv_alloc((size_t)title.n + 1); memcpy(dv_ui_title, title.p, (size_t)title.n); dv_ui_title[title.n] = 0;
     dv_ui_ver++;   // pages pick the new title up
     const char* no = getenv("DOVOD_UI_NOWINDOW");
-    if (dv_ui_ls == DV_BADSOCK || (no && *no && *no != '0')) return;
+    if (no && *no && *no != '0') return;
+    if (uw_on) { dv_canvas_title(title); return; }
+    if (dv_ui_want_own() && uw_open_window(dv_ui_title)) {
+        if (dv_ui_tree) uw_tree(dv_ui_tree, dv_ui_tree_n);
+        dv_ui_qpush("opened", 6);
+        return;
+    }
+    if (dv_ui_ls == DV_BADSOCK) return;
     char url[64]; snprintf(url, sizeof url, "http://127.0.0.1:%d/", dv_ui_port);
 #ifdef _WIN32
     char arg[96]; snprintf(arg, sizeof arg, "--app=%s", url);
@@ -333,6 +367,7 @@ static void dv_ui_push(dv_text json) {
     if (!(dv_ui_tree && dv_ui_tree_n == (size_t)json.n && !memcmp(dv_ui_tree, json.p, dv_ui_tree_n))) {   // same tree: no redraw
         free(dv_ui_tree); dv_ui_tree = dv_alloc((size_t)json.n + 1); memcpy(dv_ui_tree, json.p, (size_t)json.n);
         dv_ui_tree_n = (size_t)json.n; dv_ui_ver++;
+        if (uw_on) uw_tree(dv_ui_tree, dv_ui_tree_n);
     }
     dv_ui_pump(0);
 }

@@ -64,14 +64,20 @@ class Scope:
         self.kind, self.owned = kind, []
 
 
-def native_source(path):
-    """a module's native file, with `#include "name"` of files next to it put in place (one level):
-    the program is one C file, so data such as a font travels inside it"""
+def native_source(path, seen=None):
+    """a module's native file, with `#include "file"` of files next to it (or `../other/file.h`, another
+    module's) put in place, recursively, each file once: the program is one C file, so data such as a font
+    travels inside it"""
+    seen = set() if seen is None else seen
+    seen.add(os.path.abspath(path))
     out = []
     for ln in open(path, encoding='utf-8').read().split('\n'):
-        m = re.fullmatch(r'\s*#include\s+"([A-Za-z0-9_.-]+)"\s*', ln)
-        inc = m and os.path.join(os.path.dirname(path), m.group(1))
-        out.append(open(inc, encoding='utf-8').read() if inc and os.path.isfile(inc) else ln)
+        m = re.fullmatch(r'\s*#include\s+"((?:\.\./[A-Za-z0-9_-]+/)?[A-Za-z0-9_.-]+)"\s*', ln)
+        inc = m and os.path.abspath(os.path.join(os.path.dirname(path), m.group(1)))
+        if inc and os.path.isfile(inc):
+            out.append('' if inc in seen else native_source(inc, seen))
+        else:
+            out.append(ln)
     return '\n'.join(out)
 
 

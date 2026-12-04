@@ -1,0 +1,60 @@
+use ui
+
+record M { vol: Int, color: Text, log: Text }
+
+fn view(m: M) -> UiNode
+  assume "the screen of a test window"
+{
+  var lines: List[UiNode] = []
+  for i in 0..30 {
+    lines = lines + [UiText(text: "строка " + show(i))]
+  }
+  return UiCol(kids: [
+    UiHeading(text: "Проверка окна без браузера"),
+    UiBox(title: "Звук", kids: [
+      UiRow(kids: [UiText(text: "Громкость"), UiSlider(id: "vol", arg: 0, value: m.vol, lo: 0, hi: 100)]),
+      UiProgress(value: m.vol, total: 100)
+    ]),
+    UiRow(kids: [UiText(text: "Цвет"), UiSelect(id: "color", arg: 0, value: m.color, options: ["красный", "зелёный", "синий"]), UiButton(id: "ok", arg: 0, label: "Готово"), UiInput(id: "name", arg: 0, value: "", hint: "имя")]),
+    UiText(text: "Длинный текст, который должен переноситься по словам, когда окно узкое, а слов много — вот так, и ещё немного слов для проверки."),
+    UiHtml(html: "<b>html</b>"),
+    UiText(text: "последнее: " + m.log),
+    UiCol(kids: lines)
+  ])
+}
+
+fn main() uses ui, io {
+  match ui_listen(0, false) {
+    none => { trap("no port") }
+    some(_p) => { }
+  }
+  ui_window("Окно без браузера")
+  var m = M(vol: 30, color: "синий", log: "-")
+  ui_show(view(m))
+  while true {
+    let ev = ui_next()
+    if ev == UiClosed { break }
+    if ev != UiTick {
+      print(show(ev))
+      match ev {
+        UiChange(id, value) => {
+          if id == "vol" {
+            match parse_int(value) {
+              some(v) => { m = M(vol: v, color: m.color, log: show(ev)) }
+              none => { }
+            }
+          } else {
+            if id == "color" {
+              m = M(vol: m.vol, color: value, log: show(ev))
+            }
+          }
+        }
+        UiClick() => { m = M(vol: m.vol, color: m.color, log: show(ev)) }
+        UiTick => { }
+        UiOpened => { }
+        UiClosed => { }
+      }
+      ui_show(view(m))
+    }
+  }
+}
