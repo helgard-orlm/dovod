@@ -1,0 +1,3 @@
+down 10 20 0
+key A
+tick

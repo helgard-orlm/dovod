@@ -1,0 +1,41 @@
+use canvas
+
+fn txt(x: Int, y: Int, w: Int, h: Int, t: Text, c: Int, s: Int, f: Int) -> CanvasDraw
+  assume "a shorthand for the constructor"
+{
+  return CanvasText(x: x, y: y, w: w, h: h, text: t, color: c, size: s, flags: f)
+}
+
+fn view(n: Int) -> List[CanvasDraw]
+  ex len(view(0)) == 11
+{
+  return [
+    CanvasGrad(x: 0, y: 0, w: 240, h: 160, top: 0x203050, bottom: 0x101018),
+    CanvasRect(x: 10, y: 10, w: 60, h: 30, color: 0xE04040),
+    CanvasBox(x: 80, y: 10, w: 60, h: 30, color: 0xFFFFFF),
+    CanvasLine(x1: 150, y1: 10, x2: 230, y2: 40, color: 0x40E040),
+    txt(10, 50, 220, 20, "Привет, Довод! Hello 123", 0xFFFFFF, 12, 0),
+    txt(10, 70, 220, 20, "Жирный по центру ▶ ♪", 0xFFE080, 12, canvas_bold + canvas_center),
+    txt(10, 90, 220, 16, "mono: fn main() { 0x1F }", 0x80FF80, 10, canvas_mono),
+    txt(10, 108, 100, 16, "Очень длинная строка, которая не влезет", 0xC0C0FF, 10, 0),
+    txt(120, 108, 110, 16, "справа", 0xFFFFFF, 10, canvas_right),
+    CanvasRect(x: 10, y: 130, w: 220, h: 20, color: 0x303030),
+    txt(10, 130, 220, 20, "кадр " + show(n), 0xFFFFFF, 11, canvas_center)
+  ]
+}
+
+fn main() uses canvas, io {
+  if not canvas_open("Демо canvas", 240, 160) {
+    print("no window")
+    return
+  }
+  var n = 0
+  while true {
+    canvas_show(view(n))
+    let ev = canvas_next(30)
+    if ev == CanvasClosed { break }
+    if ev != CanvasTick { print(show(ev)) }
+    n = n + 1
+  }
+  print("frames " + show(n))
+}

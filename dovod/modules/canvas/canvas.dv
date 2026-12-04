@@ -1,5 +1,9 @@
 // Module `canvas`: one window the program draws in itself — rectangles, lines, gradients, text — and the
-// mouse, wheel, keys and dropped files that come back (Windows; drawing by GDI, so one .exe, no DLLs).
+// mouse, wheel, keys and dropped files that come back. Windows: drawing by GDI, one .exe, no DLLs. Linux: the
+// picture is drawn by the module itself (built-in DejaVu letters, Latin + Cyrillic) and shown in an X11 window,
+// no libraries; no file drop there yet; file dialogs through zenity or kdialog when the desktop has one.
+// Linux without a screen: DOVOD_CANVAS_PNG=f.png writes every picture to f.png (zoom 100%) and
+// DOVOD_CANVAS_EVENTS=file gives the events, one line each ("down 10 20 0", "key A"), then CanvasClosed.
 // Use it when the look matters (a player, a gauge, a game board); for forms and tables `ui` is simpler.
 //
 // The program describes the WHOLE picture as a value and shows it again after every change:
@@ -26,10 +30,10 @@
 // digits 0–9, and + - , . / [ ]; with "ctrl+" / "shift+" / "alt+" in front.
 // The native side keeps only the last picture (to repaint the window) and a queue of events.
 module canvas
-effect canvas "open a window, draw in it and read the mouse, keys and dropped files (Windows)"
+effect canvas "open a window, draw in it and read the mouse, keys and dropped files"
 native "canvas.h"
-  targets win64, win32
-  links "-lgdi32", "-luser32", "-lcomdlg32", "-lshell32", "-lmsimg32"
+  targets win64, win32, native, linux, linux-arm64
+  links "-lgdi32", "-luser32", "-lcomdlg32", "-lshell32", "-lmsimg32" on win64, win32
   gui
 
 const canvas_bold: Int = 1
