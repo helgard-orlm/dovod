@@ -1,0 +1,18 @@
+down 295 94 0
+move 543 94
+up 543 94
+down 120 168 0
+up 120 168
+down 120 223 0
+up 120 223
+down 238 168 0
+up 238 168
+down 500 168 0
+up 500 168
+char П
+char р
+key BACKSPACE
+char и
+key LEFT
+char ё
+wheel 300 400 0

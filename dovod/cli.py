@@ -9,7 +9,7 @@ import tempfile
 
 from .syntax import parse, Diag, DvError
 from .check import Checker, tystr
-from .cgen import CGen
+from .cgen import CGen, native_source
 from . import prove as provemod
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -103,10 +103,13 @@ def load(path):
 
     one(path, path)
     # every extern must have its C function in the module's native file — say so here, not as a C error later
+    natsrc = {}
     for it in items:
         if it.k == 'Fn' and getattr(it, 'extern', False) and it.module in modules:
             nat = modules[it.module]['native']
-            if nat and re.search(r'\bdv_' + re.escape(it.name) + r'\s*\(', open(nat, encoding='utf-8').read()) is None:
+            if nat and nat not in natsrc:
+                natsrc[nat] = native_source(nat)
+            if nat and re.search(r'\bdv_' + re.escape(it.name) + r'\s*\(', natsrc[nat]) is None:
                 raise DvError(Diag('E-MODULE', it.file, it.line, it.col,
                                    f"extern `{it.name}` has no C function `dv_{it.name}` in {os.path.basename(nat)}",
                                    f"define `static ... dv_{it.name}(...)` there (or fix the name)"))
@@ -186,12 +189,12 @@ def build_arduino(res, out_dir, fqbn):
 WIN_LIBS = ['-lshell32']
 
 
-def compile_c(csrc, out, opt, target='native', gui=False, links=()):
+def compile_c(csrc, out, opt, target='native', gui=False, links=(), defines=()):
     cdir = os.path.dirname(out)
     cfile = os.path.join(cdir, os.path.basename(out) + '.c')
     with open(cfile, 'w') as f:
         f.write(csrc)
-    extra = os.environ.get('DOVOD_CFLAGS', '').split()
+    extra = os.environ.get('DOVOD_CFLAGS', '').split() + list(defines)
     cc = TARGETS[target]
     if target == 'linux-arm64' and shutil.which(cc) is None:   # where tools/musl-arm64.sh puts it
         own = os.environ.get('DOVOD_ARM64_CC') or os.path.expanduser('~/.local/musl-arm64/bin/musl-gcc')
@@ -539,10 +542,12 @@ def cmd_trust(res, path, witness=None):
 
 
 def clines(name):
+    """lines of C, with the files it includes; lines of bare numbers (data such as a font) do not count"""
     try:
-        return sum(1 for _ in open(name if os.path.isabs(name) else os.path.join(HERE, name), encoding='utf-8'))
+        src = native_source(name if os.path.isabs(name) else os.path.join(HERE, name))
     except OSError:
         return 0
+    return sum(1 for ln in src.splitlines() if not re.fullmatch(r'[\s0-9,-]*', ln) or not ln.strip())
 
 
 def module_lines(res):
@@ -665,7 +670,7 @@ def build_wasm(res, out, exports, opt='-O2'):
     os.remove(cfile)
 
 
-def build(res, out, opt='-O2', target='native'):
+def build(res, out, opt='-O2', target='native', ui=None):
     if 'main' not in res.ck.fns:
         raise SystemExit("no `fn main()` in this program; nothing to run (use `dovod check` for libraries)")
     gen = CGen(res.ck, 'run', target)
@@ -676,7 +681,8 @@ def build(res, out, opt='-O2', target='native'):
               f"when it calls it", file=sys.stderr)
     mods = [m for m in res.ck.modules.values() if m['native'] and target in m['targets']]
     compile_c(csrc, out, opt, target, any(m['gui'] for m in mods),
-              [l for m in mods for l, only in m['links'] if only is None or target in only])
+              [l for m in mods for l, only in m['links'] if only is None or target in only],
+              [f"-DDV_UI_DEFAULT={ {'window': 1, 'browser': 2}[ui] }"] if ui else [])
     try:
         os.remove(out + '.c')
     except OSError:
@@ -686,9 +692,10 @@ def build(res, out, opt='-O2', target='native'):
 USAGE = """dovod — a language where code carries its evidence
   dovod check FILE [--json]     type-check, run every example, report
   dovod run   FILE [ARGS...]    check, compile, run
-  dovod build FILE [-o OUT] [--target native|win64|win32|linux|linux-arm64]
+  dovod build FILE [-o OUT] [--target native|win64|win32|linux|linux-arm64] [--ui window|browser]
                                 check, compile to a binary (win64/win32: a Windows .exe via MinGW;
-                                linux/linux-arm64: one static file for any Linux on x86-64 / ARM64)
+                                linux/linux-arm64: one static file for any Linux on x86-64 / ARM64;
+                                --ui: where a `ui` program shows itself — default: by itself)
   dovod build FILE --target wasm --export f,g [-o OUT.wasm]
                                 a WebAssembly module for a web page: the page calls the pure Text -> Text
                                 functions f, g (`dovod spec wasm` — the page side, a ready loader)
@@ -974,7 +981,10 @@ def main(argv=None):
             return 0
         if target not in ['native'] + LINUX and not out.endswith('.exe'):
             out += '.exe'
-        build(res, os.path.abspath(out), target=target)
+        ui = a[a.index('--ui') + 1] if '--ui' in a else None
+        if ui not in (None, 'window', 'browser'):
+            raise SystemExit("--ui window (own window, no browser) or --ui browser")
+        build(res, os.path.abspath(out), target=target, ui=ui)
         print(f"built {out}")
         return 0
     tmp = tempfile.mkdtemp(prefix='dovod_')

@@ -232,6 +232,22 @@ if bin/dovod build tests/canvas/demo.dv -o "$t/demo" >/dev/null 2>&1; then
   fi
 else echo "FAIL: build of tests/canvas/demo.dv"; fail=1; fi
 rm -f "$t"/demo "$t"/demo_s "$t"/a.png "$t"/b.png; rmdir "$t"
+# ui in its own window (no browser), without a screen: scripted window events -> the UiEv the program gets
+t=$(mktemp -d)
+if bin/dovod build tests/ui/window.dv --ui window -o "$t/w" >/dev/null 2>&1; then
+  out=$(DOVOD_CANVAS_PNG="$t/w.png" DOVOD_CANVAS_EVENTS=tests/ui/window_events.txt "$t/w")
+  want='UiOpened
+UiChange(id: "vol", arg: 0, value: "75")
+UiChange(id: "color", arg: 0, value: "зелёный")
+UiClick(id: "ok", arg: 0)
+UiChange(id: "name", arg: 0, value: "П")
+UiChange(id: "name", arg: 0, value: "Пр")
+UiChange(id: "name", arg: 0, value: "П")
+UiChange(id: "name", arg: 0, value: "Пи")
+UiChange(id: "name", arg: 0, value: "Пёи")'
+  [ "$out" = "$want" ] || { echo "FAIL: ui own window events: $out"; fail=1; }
+else echo "FAIL: build of tests/ui/window.dv --ui window"; fail=1; fi
+rm -f "$t"/w "$t"/w.png; rmdir "$t"
 DOVOD_PROOFS=0 bin/dovod check tests/strength_mem.dv 2>&1 | grep -q "notice 10 of 10" || { echo "FAIL: strength_mem.dv: memory-hungry mutant not stopped"; fail=1; }
 sh tests/agent.sh >/dev/null || { echo "FAIL: tests/agent.sh (run it for details)"; fail=1; }
 [ $fail = 0 ] && echo "all tests passed"
