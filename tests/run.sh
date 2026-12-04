@@ -220,6 +220,18 @@ if python3 -c 'import z3' 2>/dev/null; then  # proofs beyond examples (Z3 presen
 else
   echo "note: python3-z3 not installed — proofs not tested"
 fi
+# canvas on Linux: own drawing, no screen (PNG + scripted events); same pixels on every Linux build
+t=$(mktemp -d)
+if bin/dovod build tests/canvas/demo.dv -o "$t/demo" >/dev/null 2>&1; then
+  out=$(DOVOD_CANVAS_PNG="$t/a.png" DOVOD_CANVAS_EVENTS=tests/canvas/events.txt "$t/demo")
+  [ "$out" = "$(printf 'CanvasDown(x: 10, y: 20, right: false)\nCanvasKey(name: "A")\nframes 3')" ] || { echo "FAIL: canvas events on Linux: $out"; fail=1; }
+  head -c 8 "$t/a.png" | od -An -tx1 | grep -q "89 50 4e 47 0d 0a 1a 0a" || { echo "FAIL: canvas PNG"; fail=1; }
+  if command -v musl-gcc >/dev/null && bin/dovod build tests/canvas/demo.dv --target linux -o "$t/demo_s" >/dev/null 2>&1; then
+    DOVOD_CANVAS_PNG="$t/b.png" DOVOD_CANVAS_EVENTS=tests/canvas/events.txt "$t/demo_s" >/dev/null
+    cmp -s "$t/a.png" "$t/b.png" || { echo "FAIL: canvas pixels differ between native and --target linux"; fail=1; }
+  fi
+else echo "FAIL: build of tests/canvas/demo.dv"; fail=1; fi
+rm -f "$t"/demo "$t"/demo_s "$t"/a.png "$t"/b.png; rmdir "$t"
 DOVOD_PROOFS=0 bin/dovod check tests/strength_mem.dv 2>&1 | grep -q "notice 10 of 10" || { echo "FAIL: strength_mem.dv: memory-hungry mutant not stopped"; fail=1; }
 sh tests/agent.sh >/dev/null || { echo "FAIL: tests/agent.sh (run it for details)"; fail=1; }
 [ $fail = 0 ] && echo "all tests passed"

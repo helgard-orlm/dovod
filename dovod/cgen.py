@@ -6,6 +6,7 @@ so a borrow can only be invalidated inside the statement that made it; loops and
 what they look at take a snapshot (decided by the checker).
 """
 import os
+import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SC = {'Int': 'int64_t', 'Float': 'double', 'Bool': 'bool', 'Text': 'dv_text', 'Void': 'void', 'Never': 'void'}
@@ -61,6 +62,17 @@ def pf(t):
 class Scope:
     def __init__(self, kind):
         self.kind, self.owned = kind, []
+
+
+def native_source(path):
+    """a module's native file, with `#include "name"` of files next to it put in place (one level):
+    the program is one C file, so data such as a font travels inside it"""
+    out = []
+    for ln in open(path, encoding='utf-8').read().split('\n'):
+        m = re.fullmatch(r'\s*#include\s+"([A-Za-z0-9_.-]+)"\s*', ln)
+        inc = m and os.path.join(os.path.dirname(path), m.group(1))
+        out.append(open(inc, encoding='utf-8').read() if inc and os.path.isfile(inc) else ln)
+    return '\n'.join(out)
 
 
 class CGen:
@@ -967,5 +979,5 @@ class CGen:
         post = open(os.path.join(HERE, 'rt_post.h')).read()
         for mname, m in ck.modules.items():
             if self.native_here(mname):
-                post += f'\n// ---- module {mname}: native code\n' + open(m['native'], encoding='utf-8').read()
+                post += f'\n// ---- module {mname}: native code\n' + native_source(m['native'])
         return '\n'.join([pre] + covdef + mut + types + [post] + self.stubs + consts + protos + bodies + main) + '\n'

@@ -359,19 +359,29 @@ class Parser:
             if tok.val == 'gui':
                 n.gui = True
             elif tok.val == 'targets':
-                n.targets.append(self.expect('id').val)
+                n.targets.append(self.target_name())
                 while self.accept('op', ','):
-                    n.targets.append(self.expect('id').val)
+                    n.targets.append(self.target_name())
             else:   # links "-lfoo", "-lbar" [on win64, win32]
                 flags, only = [self.expect('str').val], None
                 while self.accept('op', ','):
                     flags.append(self.expect('str').val)
                 if self.at('id', 'on'):
                     self.next()
-                    only = [self.expect('id').val]
+                    only = [self.target_name()]
                     while self.accept('op', ','):
-                        only.append(self.expect('id').val)
+                        only.append(self.target_name())
                 n.links.extend((f, only) for f in flags)
+
+    def target_name(self):   # win64, native (a keyword), linux-arm64 (a name with a dash)
+        if self.at('kw', 'native'):
+            self.next()
+            return 'native'
+        name = self.expect('id').val
+        while self.peek().kind == 'op' and self.peek().val == '-':
+            self.next()
+            name += '-' + self.expect('id').val
+        return name
 
     def p_extern(self):
         self.next()
