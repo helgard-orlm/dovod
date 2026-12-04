@@ -126,8 +126,9 @@ def leading_comment(src):
 
 
 TARGETS = {'native': 'cc', 'win64': 'x86_64-w64-mingw32-gcc', 'win32': 'i686-w64-mingw32-gcc', 'arduino': None,
-           'wasm': 'clang'}
-DESKTOP = ['native', 'win64', 'win32']   # where a module's native code is assumed to work unless it says `targets`
+           'wasm': 'clang', 'linux': 'musl-gcc', 'linux-arm64': 'aarch64-linux-musl-gcc'}
+LINUX = ['linux', 'linux-arm64']   # one static file (musl) that runs on any Linux of that CPU, no libraries needed
+DESKTOP = ['native', 'win64', 'win32'] + LINUX   # where a module's native code is assumed to work unless it says `targets`
 
 # the sketch next to dovod_prog.c: the only place that touches the Arduino API
 ARDUINO_INO = r'''// Written by `dovod build --target arduino`. Do not edit: the program is dovod_prog.c next to this file.
@@ -192,10 +193,17 @@ def compile_c(csrc, out, opt, target='native', gui=False, links=()):
         f.write(csrc)
     extra = os.environ.get('DOVOD_CFLAGS', '').split()
     cc = TARGETS[target]
+    if target == 'linux-arm64' and shutil.which(cc) is None:   # where tools/musl-arm64.sh puts it
+        own = os.environ.get('DOVOD_ARM64_CC') or os.path.expanduser('~/.local/musl-arm64/bin/musl-gcc')
+        cc = own if os.path.isfile(own) else cc
     if shutil.which(cc) is None:
-        raise SystemExit(f"target {target} needs the C compiler `{cc}` (Debian/Parrot: apt install mingw-w64)")
+        how = {'linux': 'apt install musl-tools',
+               'linux-arm64': 'tools/musl-arm64.sh builds it into ~/.local (musl for ARM, about a minute)'}
+        raise SystemExit(f"target {target} needs the C compiler `{cc}` (Debian/Parrot: {how.get(target, 'apt install mingw-w64')})")
     libs = ['-lm']
-    if target != 'native':
+    if target in LINUX:
+        extra = extra + ['-static', '-s']   # one file, runs on any Linux with this CPU
+    elif target != 'native':
         extra = extra + ['-static', '-s']   # one .exe, no MinGW DLLs next to it
         libs = libs + WIN_LIBS + (['-mwindows'] if gui else [])
     libs = libs + list(links)
@@ -660,7 +668,12 @@ def build_wasm(res, out, exports, opt='-O2'):
 def build(res, out, opt='-O2', target='native'):
     if 'main' not in res.ck.fns:
         raise SystemExit("no `fn main()` in this program; nothing to run (use `dovod check` for libraries)")
-    csrc = CGen(res.ck, 'run', target).program()
+    gen = CGen(res.ck, 'run', target)
+    csrc = gen.program()
+    if gen.stubs and target != 'native':   # the program uses a module that has no code for this target
+        miss = sorted({n for n, m in res.ck.modules.items() if m['native'] and target not in m['targets']})
+        print(f"W-TARGET: module {', '.join(miss)} has no code for {target}: the program stops with a trap "
+              f"when it calls it", file=sys.stderr)
     mods = [m for m in res.ck.modules.values() if m['native'] and target in m['targets']]
     compile_c(csrc, out, opt, target, any(m['gui'] for m in mods),
               [l for m in mods for l, only in m['links'] if only is None or target in only])
@@ -673,8 +686,9 @@ def build(res, out, opt='-O2', target='native'):
 USAGE = """dovod — a language where code carries its evidence
   dovod check FILE [--json]     type-check, run every example, report
   dovod run   FILE [ARGS...]    check, compile, run
-  dovod build FILE [-o OUT] [--target native|win64|win32]
-                                check, compile to a binary (win64/win32: a Windows .exe via MinGW)
+  dovod build FILE [-o OUT] [--target native|win64|win32|linux|linux-arm64]
+                                check, compile to a binary (win64/win32: a Windows .exe via MinGW;
+                                linux/linux-arm64: one static file for any Linux on x86-64 / ARM64)
   dovod build FILE --target wasm --export f,g [-o OUT.wasm]
                                 a WebAssembly module for a web page: the page calls the pure Text -> Text
                                 functions f, g (`dovod spec wasm` — the page side, a ready loader)
@@ -958,7 +972,7 @@ def main(argv=None):
             build_wasm(res, os.path.abspath(out), ex)
             print(f"built {out} (exports: {', '.join(ex)}; the page: see `dovod spec wasm`)")
             return 0
-        if target != 'native' and not out.endswith('.exe'):
+        if target not in ['native'] + LINUX and not out.endswith('.exe'):
             out += '.exe'
         build(res, os.path.abspath(out), target=target)
         print(f"built {out}")

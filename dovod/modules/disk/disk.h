@@ -11,7 +11,13 @@
 #include <dirent.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#if defined(__has_include) && __has_include(<linux/fs.h>)
 #include <linux/fs.h>
+#else   /* musl (--target linux) ships no kernel headers: the three requests, as <linux/fs.h> defines them */
+#define BLKRRPART _IO(0x12, 95)
+#define BLKSSZGET _IO(0x12, 104)
+#define BLKGETSIZE64 _IOR(0x12, 114, size_t)
+#endif
 #ifndef O_DIRECT
 #define O_DIRECT 040000          // x86/x86-64 Linux; <fcntl.h> hides it without _GNU_SOURCE
 #endif

@@ -274,8 +274,9 @@ rand_int(lo, hi) -> Int              uses rand      // inclusive
 dovod check FILE [--json]   static checks + run all examples. Diagnostics: file:line:col, code, msg, fix.
                             Syntax errors come all at once (every lexical slip; the first error of each top-level item; at most 10, then `E-MORE`): fix them all before checking again.
 dovod run FILE [ARGS…]      check, compile (-O2), run
-dovod build FILE [-o OUT] [--target native|win64|win32]
-                            check, compile to a binary; win64/win32 = Windows .exe (needs MinGW)
+dovod build FILE [-o OUT] [--target native|win64|win32|linux|linux-arm64]
+                            check, compile to a binary; win64/win32 = Windows .exe (needs MinGW);
+                            linux/linux-arm64 = one static file for any Linux on x86-64 / ARM64
 dovod build FILE --target wasm --export f,g [-o OUT.wasm]
                             a WebAssembly module for a web page: pure Text -> Text functions f, g
                             (`dovod spec wasm` — the page side)

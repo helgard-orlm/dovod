@@ -21,7 +21,7 @@ Looked up first in `modules/` next to the program, then among the built-in ones 
 module relay                                   // first line of code; same as the folder name
 effect relay "switch the mains relay"          // the effect(s) this module brings; shown in `trust`
 native "relay.h"                               // at most one native file
-  targets native, win64                        // where that code exists (default: native, win64, win32;
+  targets native, win64                        // where that code exists (default: native, win64, win32, linux, linux-arm64;
                                                //  `arduino` — a microcontroller board — must be named)
   links "-lws2_32" on win64                    // extra linker flags (`on ...` = only for these targets)
   gui                                          // Windows: build as a window program, not a console one
@@ -83,8 +83,9 @@ fn relay_parse(raw: Text) -> RelayState        // ordinary Dovod: examples, stre
 
 ## Targets
 
-`native` (this machine), `win64`, `win32` (Windows .exe via MinGW) and `arduino` (a sketch folder for a
-microcontroller board). On `arduino` the native file is compiled as C inside the sketch and reaches the
+`native` (this machine), `win64`, `win32` (Windows .exe via MinGW), `linux`, `linux-arm64` (one static
+file on musl: no libraries needed, no kernel headers — define the few ioctl numbers yourself) and
+`arduino` (a sketch folder for a microcontroller board). On `arduino` the native file is compiled as C inside the sketch and reaches the
 hardware only through the `dv_hw_*` functions of the generated shim (see module `mcu`): pins, clock,
 sleep, serial. There `print` goes to the serial port, files and arguments do not exist, a trap repeats
 its message on the serial port forever. Small boards have kilobytes of RAM: a module for them should
