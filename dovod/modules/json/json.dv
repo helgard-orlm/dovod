@@ -267,7 +267,10 @@ fn json_read_word(t: Text, i: Int, word: Text, val: Json) -> JsonStep
   ex json_read_word("true", 0, "true", JsonBool(b: true)) == JsonStep(val: JsonBool(b: true), at: 4, err: "")
   ex json_read_word("tru", 0, "true", JsonBool(b: true)) == json_fail("expected true", 0)
 {
-  if starts_with(slice(t, i, len(t)), word) {
+  // compare only len(word) bytes: slicing to the end of t copied the rest of the document
+  // for every true/false/null, which made parsing quadratic (5 MB took 14 s)
+  let end = i + len(word)
+  if end <= len(t) and slice(t, i, end) == word {
     return JsonStep(val: val, at: i + len(word), err: "")
   }
   return json_fail("expected " + word, i)
