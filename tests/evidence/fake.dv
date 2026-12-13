@@ -1,0 +1,3 @@
+fn offline(_method: Text, _url: Text, _headers: List[Text], _body: Text, _timeout: Int) -> WebResp
+  ex offline("GET", "", [], "", 10) == WebResp(status: 0, body: "", err: "offline")
+{ return WebResp(status: 0, body: "", err: "offline") }

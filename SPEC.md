@@ -112,7 +112,10 @@ Rules:
   cases, but not a misunderstood task — the same misunderstanding goes into both. For that, give
   `dovod trust FILE --witness W.dv`: W.dv is written by someone else (a human, another model), starts
   with `use "FILE"`, and holds functions like `fn w1() -> Bool  ex w1() { return f(2) == 4 }`.
-  Every function of FILE called directly from a W.dv function that has examples becomes `witnessed`
+  Each example counts only for definitions it actually calls directly from its witness function.
+  The source path and function name must match. A skipped branch gives no credit.
+  With `--strict`, missing or failing independent evidence makes the command fail.
+  JSON reports `witness_ok` separately from the program check. A function becomes `witnessed`
   (if it was `self-checked`) or `witness-failed` (if any of those examples fails); `assumed` and
   `partial` stay as they are, with the witness result in the notes.
 
@@ -141,7 +144,7 @@ are found by themselves, and so is how a `for` loop's counter moves a length (`o
 its body computes, so `need has_knob(p)` — where `has_knob` is a `match` that returns true or false — tells
 the prover which variants can arrive, and a `trap` in the arms it rules out is proved unreachable. Write such a
 helper (with its examples) when a `need` has to say "only these variants". Each claim ends up **proved**, **counterexample** (an input that breaks it —
-`dovod prove` runs that input and says "confirmed" when the run really traps) or **open** (true or not, the
+`dovod prove` runs that input and says "confirmed" when the matching check traps at the expected site) or **open** (true or not, the
 prover could not tell). Counterexamples are mostly a missing `need`: say which inputs a function accepts.
 `W-GIVE-FAILS` — the body can break its own `give`; `W-EMPTY-GIVE` — a `give` that holds whatever the body
 returns (`give out == true or out == false`) says nothing. `trust` shows `proved/claims` per function.
@@ -271,7 +274,7 @@ rand_int(lo, hi) -> Int              uses rand      // inclusive
 ## Tools
 
 ```
-dovod check FILE [--json]   static checks + run all examples. Diagnostics: file:line:col, code, msg, fix.
+dovod check FILE [--cases DIR] [--json]   static checks + run all examples. Diagnostics: file:line:col, code, msg, fix.
                             Syntax errors come all at once (every lexical slip; the first error of each top-level item; at most 10, then `E-MORE`): fix them all before checking again.
 dovod run FILE [ARGS…]      check, compile (-O2), run
 dovod build FILE [-o OUT] [--target native|win64|win32|linux|linux-arm64] [--ui window|browser]
@@ -283,7 +286,9 @@ dovod build FILE --target wasm --export f,g [-o OUT.wasm]
                             (`dovod spec wasm` — the page side)
 dovod build FILE --target arduino [-o DIR] [--fqbn BOARD]
                             a sketch folder for a microcontroller board (module `mcu`: `dovod spec mcu`)
-dovod trust FILE [--witness W.dv] [--json]
+dovod challenge FILE [FUNCTION] [--limit N] [--save DIR] [--json]
+dovod simulate FILE SCENARIO.json
+dovod trust FILE [--witness W.dv] [--strict] [--json]
                             the ledger: capabilities, per-function status, what is taken on faith
 dovod weak FILE             every small change to the code that no example notices (see Strength)
 dovod prove FILE [--open] [--json]
@@ -294,7 +299,7 @@ dovod context FILE NAME [--callers] [--budget TOKENS]
                             before changing NAME: its code, contracts of what it calls (no bodies), the types and
                             constants it uses, the exact lines that call it, which examples will recheck it;
                             --callers adds the whole code of every direct caller (for a new signature or name)
-dovod replace FILE NEW.dv [--base SHA] [--dry] [--drop NAME] [--allow-errors] [--strength] [--json]
+dovod replace FILE NEW.dv [--accept-change] [--base SHA] [--dry] [--drop NAME] [--allow-errors] [--strength] [--json]
                             put every fn/record/enum/const of NEW.dv into FILE by name (same name = replaced,
                             new name = added, `use` lines added; `-` = stdin), check the file as it would be,
                             write only if it passes; errors are grouped by function (callers you did not touch
@@ -315,6 +320,53 @@ Workflow for an agent: write the signature and the examples first, put `?todo` i
 `trust` and remove every `partial` and every avoidable `assume`; then run `weak` and pin down what
 it lists; then `prove`: add the `need` each counterexample asks for, or handle that input. The ledger ends with what no example can reach (the C runtime, an effect's native code, the
 shells, whether the task was understood) — say so to the human instead of "all checked".
+
+### Keep earlier evidence during edits
+
+`replace` compares the clauses of replaced functions by text. Removing an `ex` or `give`, adding
+a `need`, `uses` effect or `assume`, or changing the corresponding clause requires `--accept-change`.
+Review the diff with `--dry`. For two valid programs with compatible parameter and result types,
+the old examples displaced by an edit are also run against the candidate. Unchanged examples
+already run in the ordinary check. The report lists any skipped replay. This checks examples,
+not semantic equivalence. An intentional `--drop` removes the entire definition. The separate
+`--allow-errors` option permits invalid intermediate code, where comparison may be unavailable.
+Use `--base SHA` when applying the reviewed edit.
+
+### Search for failing inputs
+
+`challenge` calls pure functions defined in the program file. It tries small values, both Int
+limits, constants from each function and their neighbours, empty and repeated elements, and
+simple combinations across arguments. It samples records and variants to limited depth.
+A rejected entry `need` is counted separately. A failure inside the body, including a callee's
+`need`, is a finding. Search uses 64 inputs per function by default (1–512), up to 1024 total,
+and 100000 loop/call steps per case. Exit 0 means the sampled calls passed, 1 means a failure,
+2 indicates an incomplete search or invalid invocation. An explicit `--limit` controls sample size.
+
+`--save DIR` writes one small Dovod test per failing location. Use one directory per program.
+The test calls the function and expects it to finish with all contracts satisfied. It makes no
+guess about the intended return value. Add your own expected value when known. A repeated
+search leaves identical files alone. Run `dovod check FILE --cases DIR` to include all saved
+`dvcase*.dv` alongside the ordinary examples. An empty directory or a case for another program
+is an error. Case files are source code. Review them as you would any other Dovod source.
+
+### Simulate effects
+
+`simulate` checks examples and runs `main` with a JSON scenario. All fields are optional.
+`files` seeds an in-memory table of exact path strings and text contents. Missing reads return
+`none`. Writes update this table or return false under `disk_full`. `expect_files` checks selected
+final contents. `stdin` and `args` supply input, `now_ms` is a fixed clock (default 0), and
+`rand_int` returns the lower bound. `expect_stdout` checks the entire output including newlines.
+The simulated main has a ten-second timeout.
+
+```json
+{"files":{"data":"old"},"disk_full":true,"expect_files":{"data":"old"},"expect_stdout":"old\nfalse\nold\n"}
+```
+
+Module C and linked module libraries are omitted. An executed external function without a
+substitute traps. Use `fixture` for a Dovod file relative to the scenario, and `mocks` to map
+effectful function names to pure Dovod substitutes of matching argument and result types.
+The replaced function's contracts still apply. See `tests/evidence/net.json` for a disconnected
+network. Simulation is a testing tool for trusted project code. It does not sandbox the compiler.
 
 ## Coming from Python (the compiler says the same when it sees these)
 

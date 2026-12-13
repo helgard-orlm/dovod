@@ -48,6 +48,7 @@ class Ob:
     def __init__(self, fn, kind, node, what):
         self.fn, self.kind, self.node, self.what = fn, kind, node, what
         self.status, self.model, self.exact = None, None, False
+        self.other_trap = self.clause = None
         self.trivial, self.args, self.confirmed = False, None, None
 
     def to_dict(self):
@@ -121,10 +122,11 @@ class Prover:
         return self.fresh('Bool', 'b').z
 
     # ---------- obligations
-    def need_ob(self, path, goal, kind, node, what):
+    def need_ob(self, path, goal, kind, node, what, clause=None):
         if not path.alive:
             return
         ob = Ob(self.fn, kind, node, what)
+        ob.clause = clause
         ob.formula = (list(path.conds), goal, len(self.facts))   # only the facts known before it
         self.obs.append(ob)
 
@@ -411,7 +413,7 @@ class Prover:
                     e2 = dict(env)
                     e2['out'] = v
                     goal = self.cond(g, e2, path, quiet=True)
-                    self.need_ob(path, goal, 'give', s, f"`give {g.src}` on this `return`")
+                    self.need_ob(path, goal, 'give', s, f"`give {g.src}` on this `return`", g)
             return env, Path(path.conds, False)
         if k in ('Break', 'Continue'):
             if loop is not None:
@@ -791,10 +793,23 @@ class Prover:
                 self.expr(it, env, path, quiet)
             return Sym('coll', ty, z=z3.IntVal(len(e.items)))
         if k == 'MapLit':
+            keys = []
             for ke, ve in e.entries:
-                self.expr(ke, env, path, quiet)
+                keys.append(self.expr(ke, env, path, quiet))
                 self.expr(ve, env, path, quiet)
-            return Sym('coll', ty, z=z3.IntVal(len(e.entries)))   # the checker rejects literal duplicate keys
+            # A repeated key replaces its value. Count distinct symbolic Int keys
+            # for small literals, bound the rest without assuming distinctness.
+            literals = {(k.k, k.v) for k, _ in e.entries if k.k in ('Int', 'Str')}
+            if len(literals) == len(keys):
+                return Sym('coll', ty, z=z3.IntVal(len(keys)))
+            if len(keys) <= 24 and all(k.kind == 'int' for k in keys):
+                size = z3.IntVal(1)
+                for i, key in enumerate(keys[1:], 1):
+                    size += z3.If(z3.And(*[key.z != old.z for old in keys[:i]]), 1, 0)
+                return Sym('coll', ty, z=size)
+            size = self.fresh(ty, 'map')
+            self.facts.append(z3.And(size.z >= max(1, len(literals)), size.z <= len(keys)))
+            return size
         if k == 'Un':
             v = self.expr(e.e, env, path, quiet)
             if e.op == 'not':
@@ -946,6 +961,14 @@ class Prover:
     def call(self, e, env, path, quiet):
         name = e.name
         ty = getattr(e, 'ty', None)
+        if name == 'or_else' and getattr(e, 'builtin', False):
+            o = self.expr(e.args[0], env, path, quiet)
+            if o.kind != 'opt':
+                return self.fresh(ty, name)
+            if z3.is_true(o.some):
+                return o.val
+            fallback = self.expr(e.args[1], env, path.plus(z3.Not(o.some)), quiet)
+            return self.join_vals([(o.some, o.val), (z3.BoolVal(True), fallback)])
         args = [self.expr(a, env, path, quiet) for a in e.args]
         ints = all(a.kind == 'int' for a in args)
         if name == 'len' and args and args[0].kind == 'coll':
@@ -992,9 +1015,6 @@ class Prover:
             r = self.fresh(ty, 'find')
             self.facts.append(z3.Implies(r.some, z3.And(r.val.z >= 0, r.val.z + args[1].z <= args[0].z)))
             return r
-        if name == 'or_else' and len(args) == 2 and args[0].kind == 'opt':
-            o, d = args
-            return self.join_vals([(o.some, o.val), (z3.BoolVal(True), d)])
         if name == 'show':
             r = self.fresh('Text', 'show')
             self.facts.append(r.z >= 1)
@@ -1010,7 +1030,7 @@ class Prover:
             for nd in g.node.needs:
                 c = self.cond(nd, cenv, path, quiet=True)
                 if not quiet:
-                    self.need_ob(path, c, 'need', e, f"`{name}`'s `need {nd.src}` at this call")
+                    self.need_ob(path, c, 'need', e, f"`{name}`'s `need {nd.src}` at this call", nd)
                     self.facts.append(z3.Implies(here, c))   # past the call, the need held (checked at run time)
             if g.ret == 'Void':
                 return Sym('opaque', 'Void')

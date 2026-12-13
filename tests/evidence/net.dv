@@ -1,0 +1,5 @@
+use web
+fn main() uses io, proc {
+  let r = web_fetch("GET", "https://example.invalid", [], "", 500)
+  print(r.err)
+}

@@ -25,7 +25,7 @@ echo "$out" | grep -q "E-ARGS" || { echo "FAIL: replace: E-ARGS"; fail=1; }
 { cat tests/agent/sig.dv; printf '\nfn main() uses io, env {\n  let a = args()\n  if len(a) > 0 {\n    print(greet(a[0], "!"))\n  } else {\n    print(greet("", "!"))\n  }\n}\n'; } > "$D/new.dv"
 sha=$(sha256sum "$D/p.dv" | cut -c1-16)
 bin/dovod replace "$D/p.dv" "$D/new.dv" --base deadbeef >/dev/null 2>&1; [ $? = 3 ] || { echo "FAIL: replace: stale --base not refused"; fail=1; }
-out=$(bin/dovod replace "$D/p.dv" "$D/new.dv" --base "$sha" 2>&1) || { echo "FAIL: replace: good change refused"; echo "$out"; fail=1; }
+out=$(bin/dovod replace "$D/p.dv" "$D/new.dv" --base "$sha" --accept-change 2>&1) || { echo "FAIL: replace: good change refused"; echo "$out"; fail=1; }
 echo "$out" | grep -q "^written" || { echo "FAIL: replace: not written"; fail=1; }
 bin/dovod check "$D/p.dv" >/dev/null 2>&1 || { echo "FAIL: replace: written file does not check"; fail=1; }
 [ "$(grep -c '^fn ' "$D/p.dv")" = 2 ] || { echo "FAIL: replace: duplicated functions"; fail=1; }

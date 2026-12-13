@@ -95,6 +95,8 @@ class CGen:
         self.fn = None
         self.mut_on = False      # generating the body of a function whose examples can judge mutants
         self.bmuts = []          # body mutants: {'fn', 'line', 'col', 'what'}; id = index + 1
+        self.scenario = None
+        self.trace = False
         self.probe = None        # a set of function names: run only their examples, no strength phase
         for t in ALWAYS:
             self.reg(t)
@@ -406,7 +408,12 @@ class CGen:
             self.emit(f"{x} = {init};")
         return x
 
+    def detailed(self):
+        return getattr(self.probe, 'locations', False)
+
     def loc(self, node):
+        if self.detailed() and self.fn:
+            return cstr(f"{self.fn.name}:{node.line}:{node.col}")
         return cstr(f"{os.path.basename(node.file)}:{node.line}")
 
     def newcov(self, line, kind, stmts=None):
@@ -569,7 +576,13 @@ class CGen:
         if e.builtin:
             c = self.builtin(e)
         else:
-            c = f"F_{e.name}({', '.join(self.val(a) for a in e.args)})"
+            args = [self.val(a) for a in e.args]
+            target = self.ck.fns[e.name]
+            if self.detailed() and target.node.needs:
+                args.append(self.loc(e))
+            if self.trace and not target.uses and target.ret != 'Void' and not target.node.extern:
+                args.append(str(self.fn_id[self.fn.name] if self.fn else -1))
+            c = f"F_{e.name}({', '.join(args)})"
         if e.effectful and t not in ('Void', 'Never'):
             x = self.newtemp(t) if self.heap(t) else self.plain(t)
             self.emit(f"{x} = {c};")
@@ -762,6 +775,8 @@ class CGen:
             else:
                 r = self.plain(t, self.val(e, sink=True))
             self.frees(self.scopes, skip)
+            if self.detailed() and self.fn.node.gives:
+                self.emit(f"dv_return_site = {self.loc(s)};")
             self.emit(f"return {r};")
         elif k in ('Break', 'Continue'):
             i = len(self.scopes) - 1
@@ -791,6 +806,11 @@ class CGen:
         mutable = self.mode == 'test' and f.ret != 'Void' and not f.uses and f.name != 'main' and not n.extern
         contract = bool(n.needs or n.gives) or mutable or n.extern
         impl = f"F_{f.name}__impl" if contract else f"F_{f.name}"
+        mock = self.scenario.get('mocks', {}).get(f.name) if self.scenario else None
+        if mock:
+            self.start()
+            self.gen_wrapper(f, 'F_' + mock, params, ret, False, protos, bodies)
+            return
         if n.extern:
             # the body is `dv_<name>` in the module's native file: arguments are borrowed, the result is owned
             impl = f"dv_{f.name}"
@@ -798,6 +818,8 @@ class CGen:
                 m = self.ck.modules[n.module]
                 where = ', '.join(m['targets']) if m['native'] else 'no target (the module has no native file)'
                 msg = f"`{f.name}` (module {n.module}) has native code only for: {where}; this build is {self.target}"
+                if self.scenario is not None:
+                    msg = f"simulation: missing mock for {f.name}"
                 self.stubs.append(f"static {ret} {impl}({params}) {{ dv_trap({cstr(msg)}, \"runtime\"); }}")
         else:
             protos.append(f"static {ret} {impl}({params});")
@@ -822,12 +844,22 @@ class CGen:
 
     def gen_wrapper(self, f, impl, params, ret, mutable, protos, bodies):
         n = f.node
+        extra = []
+        if self.detailed() and n.needs:
+            extra.append("const char *dv_call_site")
+        if self.trace and mutable:
+            extra.append("int dv_caller")
+        if extra:
+            params = ', '.join(([params] if params != 'void' else []) + extra)
         protos.append(f"static {ret} F_{f.name}({params});")
         self.start()
         self.scopes.append(Scope('fn'))
+        if self.trace and mutable:
+            self.emit(f"if (!dv_quiet && dv_caller == dv_owner) dv_direct[{self.fn_id[f.name]}] = 1;")
         for e in n.needs:
             c = self.val(e)
-            self.emit(f"if (!({c})) dv_trap({cstr('need failed: ' + e.src + ' — in call to ' + f.name)}, {self.loc(e)});")
+            prefix = "dv_origin = dv_call_site; " if self.detailed() else ""
+            self.emit(f"if (!({c})) {{{prefix}dv_trap({cstr('need failed: ' + e.src + ' — in call to ' + f.name)}, {self.loc(e)}); }}")
         call = f"{impl}({', '.join('v_' + p for p, _ in f.params)})"
         if f.ret == 'Void':
             self.emit(call + ";")
@@ -840,9 +872,12 @@ class CGen:
                 self.emit(f"dv_depth[{k}]--;")
             else:
                 self.emit(f"{ret} v_out = {call};")
+            if self.detailed() and n.gives:
+                self.emit("const char *returned = dv_return_site;")
             for e in n.gives:
                 c = self.val(e)
-                self.emit(f"if (!({c})) dv_trap({cstr('give failed: ' + e.src + ' — result of ' + f.name)}, {self.loc(e)});")
+                prefix = "dv_origin = returned; " if self.detailed() else ""
+                self.emit(f"if (!({c})) {{{prefix}dv_trap({cstr('give failed: ' + e.src + ' — result of ' + f.name)}, {self.loc(e)}); }}")
             if mutable:
                 t = f.ret
                 self.emit(f"if (dv_mut_mode && dv_mut_target == {k} && dv_depth[{k}] == 0) {{")
@@ -932,10 +967,23 @@ class CGen:
             main.append("int main(void) { dv_test_mode = 1;")
             main.append(f"for (int i = 0; i < {E}; i++) {{ int k = dv_ex_fn[i];")
             main.append('  memset(dv_ran, 0, sizeof dv_ran); memset(dv_seen, 0, sizeof dv_seen); dv_steps = 0;')
+            bounded = getattr(self.probe, 'bounded', False)
+            if bounded:
+                main.append("dv_fuel = 100000; dv_mut_on = 1; memset(dv_depth, 0, sizeof dv_depth);")
+            if self.trace:
+                main.append("dv_owner = k; memset(dv_direct, 0, sizeof dv_direct);")
+            if self.detailed():
+                main.append('dv_origin = "";')
+            mutate = '' if bounded else 'dv_mutate(i, k, dv_ex_tab[i]);'
             main.append('  if (setjmp(dv_jmp) == 0) { if (dv_ex_tab[i]()) { printf("EX\\t%d\\tok\\n", i); '
                         'memcpy(dv_touch[i], dv_seen, sizeof dv_seen); dv_exsteps[i] = dv_steps; dv_exok[i] = 1; '
-                        'if (!dv_ran[k]) printf("NORUN\\t%d\\n", i); dv_mutate(i, k, dv_ex_tab[i]); } } '
-                        'else printf("EX\\t%d\\ttrap\\t%s\\n", i, dv_trap_msg); fflush(stdout); }')
+                        'if (!dv_ran[k]) printf("NORUN\\t%d\\n", i); ' + mutate + ' } } '
+                        'else printf("EX\\t%d\\ttrap\\t%s\\n", i, dv_trap_msg); fflush(stdout);')
+            if self.trace:
+                main.append(f'for (int j=0; j<{F}; j++) if (dv_direct[j]) printf("DIRECT\\t%d\\t%d\\n", i, j);')
+            if self.detailed():
+                main.append('printf("SITE\\t%d\\t%s\\n", i, dv_origin);')
+            main.append("}")
             main.append(f'for (int i = 0; i < {len(self.cov)}; i++) printf("COV\\t%d\\t%lld\\n", i, dv_cov[i]);')
             # body mutants: switch on one small change at a time; an example "notices" it if it stops passing
             main.append("fflush(stdout); dv_quiet = 1; clock_t t0 = clock();")
@@ -957,6 +1005,12 @@ class CGen:
                       "static int dv_bm = 0; static long long dv_steps = 0, dv_fuel = 0;",
                       '#define DV_STEP do { dv_steps++; if (dv_bm && --dv_fuel < 0) dv_trap("mutant ran too long", "mutant"); } while (0)',
                       "#define DV_ENTER(k) do { dv_seen[k] = 1; DV_STEP; } while (0)"]
+            if bounded:
+                covdef.extend(['#undef DV_STEP', '#define DV_STEP do { if (--dv_fuel < 0) dv_trap("step limit", "budget"); } while (0)'])
+            if self.detailed():
+                covdef.append('static const char *dv_return_site = "", *dv_origin = "";')
+            if self.trace:
+                covdef.append(f"static int dv_owner; static unsigned char dv_direct[{F+1}];")
             mut = [f"static int dv_depth[{len(ck.fns) + 1}];", f"static int dv_ran[{len(ck.fns) + 1}];",
                    "static int dv_mut_mode, dv_mut_target = -1, dv_mut_fired, dv_quiet;",
                    # run example i twice more, with f's outermost result replaced by the zero / perturbed value
@@ -974,6 +1028,8 @@ class CGen:
         else:
             if self.target == 'arduino':   # the sketch's setup() calls this
                 main.append("void dovod_main(void) { F_main(); }")
+            elif self.scenario is not None:
+                main.append("int main(int argc, char** argv) { dv_argc = argc; dv_argv = argv; sim_init(); F_main(); sim_finish(); return 0; }")
             elif self.target == 'wasm':    # the page calls exported functions; `main` is not run
                 main.extend(self.wasm_exports())
             else:

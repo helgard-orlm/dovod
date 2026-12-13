@@ -1,0 +1,150 @@
+"""Black-box regressions. All destructive test gestures target private copies."""
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+D = HERE.parents[1] / 'bin/dovod'
+
+
+def run(*args, code=0):
+    p = subprocess.run([D, *args], cwd=root, text=True, capture_output=True, timeout=40)
+    assert p.returncode == code, (args, p.returncode, p.stdout, p.stderr)
+    return p.stdout
+
+
+def data(*args, code=0):
+    return json.loads(run(*args, '--json', code=code))
+
+
+def put(file, src):
+    (root / file).write_text(src, encoding='utf-8')
+
+
+def proof():
+    if not importlib.util.find_spec('z3'):
+        print('Z3 absent, skipping proof tests')
+        return
+    for name, kind in [('divide', 'div'), ('lazy', 'give')]:
+        claims = data('prove', HERE / (name + '.dv'))['claims']
+        bad = [x for x in claims if x['status'] == 'refuted']
+        assert len(bad) == 1 and bad[0]['kind'] == kind and bad[0]['confirmed'], bad
+    dynamic = (HERE / 'lazy.dv').read_text().split('fn pick')[0] + '''fn pick(x: Opt[Int], y: Int) -> Int
+  give out > 0
+  ex pick(some(1), 0) == 1
+  ex pick(none, 1) == 1
+{ return or_else(x, positive(y)) }
+'''
+    put('dynamic.dv', dynamic)
+    found = {c['kind']: c for c in data('prove', 'dynamic.dv')['claims'] if c['confirmed']}
+    assert 'x=none' in found['need']['input'] and 'x=some' in found['give']['input']
+    put('both.dv', '''fn both(x: Int) -> Int
+  give out > 0
+  ex both(1) == 1
+{ return 1 / x }
+''')
+    claims = data('prove', 'both.dv')['claims']
+    assert any(c['kind'] == 'div' and c['confirmed'] for c in claims)
+    put('shadow.dv', '''fn first(x: Int) -> Int
+  need x >= 0
+  give out > 0
+  ex first(1) == 1
+{
+  let _y = 1 / x
+  return x
+}
+''')
+    claims = data('prove', 'shadow.dv')['claims']
+    assert any(c['kind'] == 'give' and not c['confirmed'] and c['other_trap'] for c in claims), claims
+    put('keys.dv', '''fn size(x: Text) -> Int
+  give out == 2
+  ex size("a") == 2
+{ return len({"b": 1, x: 2}) }
+''')
+    assert all(c['status'] != 'proved' for c in data('prove', 'keys.dv')['claims'] if c['kind'] == 'give')
+
+
+def editing():
+    original = 'fn twice(x: Int) -> Int\n  ex twice(2) == 4\n{ return x + x }\n'
+    put('base.dv', original)
+    put('other.dv', original.replace('4', '6').replace('x + x', 'x * 3'))
+    for src, expr, status in [('other', 'twice(2) == 6', 'self-checked'),
+                              ('base', 'true or twice(2) == 6', 'self-checked'),
+                              ('base', 'twice(2) == 6', 'witness-failed'),
+                              ('base', 'twice(2) == 4', 'witnessed')]:
+        put('w.dv', f'use "{src}.dv"\nfn probe() -> Bool\n  ex probe()\n{{ return {expr} }}\n')
+        report = data('trust', 'base.dv', '--witness', 'w.dv', '--strict',
+                      code=0 if status == 'witnessed' else 1)
+        assert report['functions'][0]['status'] == status, report
+        assert report['witness_ok'] == (status == 'witnessed')
+    put('w.dv', '''use "base.dv"
+fn probe(b: Bool) -> Bool
+  ex probe(false)
+  ex probe(true)
+{ return b or twice(2) == 4 }
+''')
+    assert data('trust', 'base.dv', '--witness', 'w.dv')['functions'][0]['witness'] == '1/1'
+    r = data('replace', 'base.dv', 'other.dv', '--allow-errors', code=1)
+    assert not r['written'] and 'got 6, expected 4' in str(r['evidence'])
+    assert (root / 'base.dv').read_text() == original
+    put('assume.dv', original.replace('ex twice(2) == 4', 'assume "later"'))
+    assert not data('replace', 'base.dv', 'assume.dv', code=1)['written']
+    assert data('replace', 'base.dv', 'other.dv', '--accept-change')['written']
+    assert (root / 'base.dv').read_text() == (root / 'other.dv').read_text()
+
+
+def challenge():
+    src = (HERE / 'divide.dv').read_text()
+    put('p.dv', src)
+    for _ in range(2):
+        r = data('challenge', 'p.dv', 'count', '--save', 'cases', code=1)
+        assert r['rejected'] and {f['call'] for f in r['failures']} == {'count(0)', 'count(9223372036854775807)'}
+    assert len(list((root / 'cases').glob('*.dv'))) == 2
+    assert len(data('check', 'p.dv', '--cases', 'cases', code=1)['errors']) == 2
+    put('p.dv', src.replace('10 / (len(m) - 1 + x)', '10 / len(m)'))
+    assert data('check', 'p.dv', '--cases', 'cases')['ok']
+    assert data('check', 'base.dv', '--cases', 'cases', code=1)['errors'][0]['code'] == 'E-CASES'
+    rows = data('challenge', HERE.parents[1] / 'examples/prices.dv', 'row')
+    assert rows['tested'] and rows['rejected'] and not rows['skipped']
+    put('loop.dv', '''fn loop(n: Int) -> Int
+  ex loop(1) == 1
+{
+  while n == 0 { }
+  return n
+}
+''')
+    assert data('challenge', 'loop.dv', '--limit', '2', code=2)['limited'] == 1
+
+
+def simulate():
+    put('mix.dv', '''fn main() uses io, env, clock, rand {
+  print(args()[0] + or_else(read_line(), "bad"))
+  print(show(now_ms()))
+  print(show(rand_int(3, 5)))
+}
+''')
+    put('mix.json', json.dumps(dict(args=['abc'], stdin='123\n', now_ms=4, expect_stdout='abc123\n4\n3\n')))
+    run('simulate', 'mix.dv', 'mix.json')
+    put('data', 'host file')
+    run('simulate', HERE / 'sim.dv', HERE / 'full.json')
+    put('normal.json', json.dumps(dict(expect_files={'data': 'new'}, expect_stdout='missing\ntrue\nnew\n')))
+    run('simulate', HERE / 'sim.dv', 'normal.json')
+    assert (root / 'data').read_text() == 'host file'
+    run('simulate', HERE / 'net.dv', HERE / 'net.json')
+    put('empty.json', '{}')
+    run('simulate', HERE / 'net.dv', 'empty.json', code=1)
+    put('bad.json', '{"disk_ful":true}')
+    run('simulate', HERE / 'sim.dv', 'bad.json', code=2)
+    put('bad.json', '{"expect_stdout":"wrong"}')
+    run('simulate', HERE / 'sim.dv', 'bad.json', code=1)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    proof()
+    editing()
+    challenge()
+    simulate()
+    print('evidence tests passed')

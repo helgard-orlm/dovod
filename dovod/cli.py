@@ -1,4 +1,5 @@
 """Dovod command line: check | run | build | trust | card | spec."""
+import glob
 import json
 import os
 import re
@@ -31,7 +32,7 @@ def find_module(name, root_path):
 OVERRIDE = {}   # realpath -> text: `dovod replace` checks a file as it WOULD be, without writing it
 
 
-def load(path):
+def load(path, cases=None):
     """Parse `path` and everything it `use`s (files and modules).
     Returns (items, modules): every item carries `.module` (a module name or None);
     modules = {name: {'file', 'dir', 'effects': {name: doc}, 'native', 'targets', 'links', 'gui', 'root'}}."""
@@ -102,6 +103,19 @@ def load(path):
             items.append(it)
 
     one(path, path)
+    if cases is not None:
+        files = sorted(glob.glob(os.path.join(glob.escape(cases), 'dvcase*.dv')))
+        if not files:
+            raise DvError(Diag('E-CASES', cases, 1, 1, 'no dvcase*.dv files here'))
+        for case in files:
+            try:
+                first = parse(open(case, encoding='utf-8').read(), case)[0]
+            except (OSError, IndexError) as err:
+                raise DvError(Diag('E-CASES', case, 1, 1, f'invalid case file: {err}'))
+            if (first.k != 'Use' or first.module or
+                    os.path.realpath(os.path.join(os.path.dirname(case), first.path)) != os.path.realpath(path)):
+                raise DvError(Diag('E-CASES', case, 1, 1, 'case belongs to another program'))
+            one(case, case)
     # every extern must have its C function in the module's native file — say so here, not as a C error later
     natsrc = {}
     for it in items:
@@ -219,6 +233,13 @@ def compile_c(csrc, out, opt, target='native', gui=False, links=(), defines=()):
                          + r.stderr[:3000])
 
 
+def trial_limits():
+    import resource
+    for kind, bound in [(resource.RLIMIT_AS, 768 << 20), (resource.RLIMIT_STACK, 64 << 20)]:
+        soft, hard = resource.getrlimit(kind)
+        resource.setrlimit(kind, (bound if hard == resource.RLIM_INFINITY else min(bound, hard), hard))
+
+
 def big_stack():
     """Examples run under mutants may recurse far deeper than the real code; give them room."""
     try:
@@ -241,15 +262,19 @@ class Result:
         self.proof = None
 
 
-def analyse(path, run_examples=True, probe=None):
+def analyse(path, run_examples=True, probe=None, trace=False, extra=None, cases=None, simulated=False):
     """Static check, then (if clean) compile and run every example with coverage.
     probe = a set of function names: run only their examples, skip strength (used to confirm counterexamples)."""
     res = Result()
     try:
-        items, modules = load(path)
+        items, modules = load(path, cases)
     except DvError as ex:
         res.diags.extend(ex.diags)
         return res
+    if extra:
+        for item in items:
+            if item.k == 'Fn' and item.name in extra:
+                item.exs += extra[item.name]
     ck = Checker(items, modules)
     res.ck = ck
     res.diags = ck.run()
@@ -267,8 +292,9 @@ def analyse(path, run_examples=True, probe=None):
         if n.extern:
             rep[f.name]['status'] = 'extern'
     if run_examples:
-        gen = CGen(ck, 'test', 'native')
+        gen = CGen(ck, 'test', 'simulation' if simulated else 'native')
         gen.probe = probe
+        gen.trace = trace
         csrc = gen.program()
         tmp = tempfile.mkdtemp(prefix='dovod_')
         try:
@@ -276,7 +302,8 @@ def analyse(path, run_examples=True, probe=None):
             compile_c(csrc, exe, '-O0')
             try:
                 out = subprocess.run([exe], capture_output=True, text=True, errors="replace", timeout=60,
-                                     preexec_fn=big_stack if os.name == 'posix' else None)
+                                     preexec_fn=(trial_limits if getattr(probe, 'bounded', False) else big_stack)
+                                     if os.name == 'posix' else None)
                 lines, crashed = out.stdout.splitlines(), out.returncode != 0
                 why = f"crashed (exit code {out.returncode}; e.g. stack overflow from deep recursion)"
             except subprocess.TimeoutExpired as ex:
@@ -286,12 +313,22 @@ def analyse(path, run_examples=True, probe=None):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         done = set()
+        res.traps = {}
+        res.sites, res.direct, res.outcomes = {}, {}, {}
+        names = list(ck.fns)
         for ln in lines:
             p = ln.split('\t')
-            if p[0] == 'EX':
+            if p[0] == 'DIRECT':
+                res.direct.setdefault(int(p[1]), set()).add(names[int(p[2])])
+            elif p[0] == 'SITE':
+                res.sites[gen.exs[int(p[1])][0]] = p[2]
+            elif p[0] == 'EX':
                 i = int(p[1])
                 done.add(i)
                 fn, e = gen.exs[i]
+                if p[2] == 'trap':
+                    res.traps[i] = p[3]
+                res.outcomes[i] = (fn, e, p[2] == 'ok')
                 if p[2] == 'ok':
                     rep[fn]['passed'] += 1
                 elif p[2] == 'fail':
@@ -383,7 +420,10 @@ def analyse(path, run_examples=True, probe=None):
 
 def report(res, as_json, quiet_ok=False):
     if as_json:
-        print(json.dumps({'ok': res.ok, 'errors': [d.to_dict() for d in res.diags],
+        witness = {}
+        if hasattr(res, 'witness_ok'):
+            witness = dict(witness_ok=res.witness_ok, witness_errors=[d.to_dict() for d in res.witness_errors])
+        print(json.dumps({**witness, 'ok': res.ok, 'errors': [d.to_dict() for d in res.diags],
                           'warnings': [d.to_dict() for d in res.warns],
                           'functions': [{k: ([{x: m[x] for x in ('line', 'col', 'what')} for m in v] if k == 'weak' else v)
                                          for k, v in f.items() if k not in ('file',)} for f in res.fns]},
@@ -432,28 +472,35 @@ def manifest(ck):
 def apply_witness(res, wpath):
     """Run a witness file (examples by another author that `use` this code). Functions it calls
     directly become `witnessed` (all its examples pass) or `witness-failed`."""
-    w = analyse(wpath)
+    w = analyse(wpath, trace=True)
+    res.witness_ok = False
     if w.ck is None or any(d.code != 'E-EXAMPLE' for d in w.diags):
-        report(w, False)
-        raise SystemExit(f"witness file {wpath} does not check (see above)")
-    wfile = os.path.normpath(wpath)
+        res.diags.extend(w.diags)
+        res.ok = False
+        return w
+    wfile = os.path.realpath(wpath)
     own = {f['name']: f for f in res.fns}
-    wfns = [f for f in w.ck.fns.values() if os.path.normpath(f.node.file) == wfile]
-    failed_lines = [d.line for d in w.diags if os.path.normpath(d.file) == wfile]
     hits = {}
-    for f in wfns:
-        bad = any(f.node.line <= ln <= f.node.end_line for ln in failed_lines)
-        n_ex = len(f.node.exs)
-        if n_ex == 0:
+    for i, (fn, example, passed) in w.outcomes.items():
+        if os.path.realpath(example.file) != wfile:
             continue
-        for callee in f.calls:
-            if callee in own:
-                h = hits.setdefault(callee, [0, 0])
-                h[0] += n_ex
-                h[1] += 0 if bad else n_ex
+        for callee in w.direct.get(i, ()):
+            if callee not in own:
+                continue
+            source = os.path.realpath(w.ck.fns[callee].node.file)
+            if source == wfile or source != os.path.realpath(own[callee]['file']):
+                continue
+            h = hits.setdefault(callee, [0, 0])
+            h[0] += 1
+            h[1] += int(passed)
+    res.witness_ok = bool(hits) and w.ok
+    if not hits:
+        res.warns.append(Diag('W-WITNESS', wpath, 1, 1, 'no independent example directly ran a matching definition'))
     for name, (total, ok) in hits.items():
         f = own[name]
         f['witness'] = f"{ok}/{total}"
+        if f['status'] in ('assumed', 'partial'):
+            continue
         if ok < total:
             f['status'] = 'witness-failed'
         elif f['status'] == 'self-checked':
@@ -465,6 +512,8 @@ def cmd_trust(res, path, witness=None):
     ck = res.ck
     used = manifest(ck)
     print(f"TRUST LEDGER  {path}")
+    if witness is not None and not res.witness_ok:
+        print("  witness: failed or no matching direct calls")
     print("  can:    " + ('; '.join(f"{ck.effect_doc[u]} ({u})" for u in used) or "nothing but compute"))
     extra = [] if any(u in ('web', 'ui') for u in used) else ["network"]   # the only effects that open a port
     if 'proc' not in ck.effects:                                            # module proc not loaded: no way to start a program
@@ -690,7 +739,7 @@ def build(res, out, opt='-O2', target='native', ui=None):
 
 
 USAGE = """dovod — a language where code carries its evidence
-  dovod check FILE [--json]     type-check, run every example, report
+  dovod check FILE [--cases DIR] [--json]     type-check, run every example, report
   dovod run   FILE [ARGS...]    check, compile, run
   dovod build FILE [-o OUT] [--target native|win64|win32|linux|linux-arm64] [--ui window|browser]
                                 check, compile to a binary (win64/win32: a Windows .exe via MinGW;
@@ -702,7 +751,11 @@ USAGE = """dovod — a language where code carries its evidence
   dovod build FILE --target arduino [-o DIR] [--fqbn BOARD]
                                 write a sketch folder for a microcontroller board (see `dovod spec mcu`);
                                 with --fqbn also compile it with arduino-cli
-  dovod trust FILE [--witness W.dv] [--json]
+  dovod challenge FILE [FUNCTION] [--limit N] [--save DIR] [--json]
+                                try boundary inputs, save failing cases for check --cases DIR
+  dovod simulate FILE SCENARIO.json
+                                run main with virtual files and optional Dovod mocks
+  dovod trust FILE [--witness W.dv] [--strict] [--json]
                                 ledger: what the program can do, what is checked, what is assumed;
                                 W.dv = examples by another author (`use`s FILE)
   dovod weak  FILE              places where the code could change and no example would notice
@@ -714,7 +767,7 @@ USAGE = """dovod — a language where code carries its evidence
                                 before changing one function: its code, contracts of what it calls, the types it
                                 uses, the exact lines that call it, which examples will recheck it — nothing else;
                                 --callers: also the whole code of every direct caller (to change a signature or name)
-  dovod replace FILE NEW.dv [--base SHA] [--dry] [--drop NAME] [--allow-errors] [--strength] [--json]
+  dovod replace FILE NEW.dv [--accept-change] [--base SHA] [--dry] [--drop NAME] [--allow-errors] [--strength] [--json]
                                 put every fn/record/enum/const of NEW.dv into FILE by name (replace or add; `-` =
                                 stdin), check the result in memory and write only if it passes; says what changed
                                 (--strength: also measure the examples' strength — slower)
@@ -777,8 +830,12 @@ def proof_line(res):
     return txt + (" — `dovod prove` lists them" if len(real) > pr or loops.count('ends') < len(loops) else '')
 
 
+class ProofProbe(set):
+    locations = True
+
+
 def confirm(res, path, p):
-    """Run each counterexample that can be written as literals: a real trap confirms it."""
+    """Run each counterexample that can be written as literals: only the matching trap confirms it."""
     obs = [o for o in p.obs if o.status == 'refuted' and o.args is not None
            and not res.ck.fns[o.fn].uses and o.fn != 'main']
     if not obs:
@@ -796,7 +853,7 @@ def confirm(res, path, p):
             names[name] = o
             src += [f"fn {name}() -> Bool", f"  ex {name}() == true", "{", body, "  return true", "}", ""]
         open(pf, 'w', encoding='utf-8').write('\n'.join(src))
-        r = analyse(pf, probe=set(names))
+        r = analyse(pf, probe=ProofProbe(names))
         if r.ck is None or any(d.code not in ('E-EXAMPLE', 'E-VACUOUS') for d in r.diags):
             return                      # the probe did not build: leave them unconfirmed
         trapped = {}
@@ -806,7 +863,20 @@ def confirm(res, path, p):
                 if m:
                     trapped[m.group(1)] = d.msg.split(' — ', 1)[1] if ' — ' in d.msg else 'trap'
         for name, o in names.items():
-            o.confirmed = trapped.get(name, False)
+            msg = trapped.get(name, '')
+            site = f"{o.fn}:{o.node.line}:{o.node.col}"
+            if o.clause:
+                owner = o.fn if o.kind == 'give' else o.node.name
+                loc = f"{owner}:{o.clause.line}:{o.clause.col}"
+                match = (r.sites.get(name) == site and msg.endswith(f"(at {loc})")
+                         and msg.startswith(o.kind + ' failed: '))
+            else:
+                match = msg.endswith(f"(at {site})")
+                if o.kind == 'div':
+                    match = match and msg.startswith("division by zero")
+            o.confirmed = msg if match else False
+            if msg and not match:
+                o.other_trap = msg
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -818,7 +888,7 @@ def cmd_prove(res, path, show_open=False, as_json=False):
     p = res.proof
     confirm(res, path, p)
     if as_json:
-        print(json.dumps({'claims': [dict(o.to_dict(), trivial=o.trivial, confirmed=o.confirmed) for o in p.obs],
+        print(json.dumps({'claims': [dict(o.to_dict(), trivial=o.trivial, confirmed=o.confirmed, other_trap=o.other_trap) for o in p.obs],
                           'loops': [{'fn': fn, 'line': s.line, 'status': st} for fn, s, st in p.loop_info],
                           'empty_gives': [{'fn': fn, 'line': g.line, 'give': g.src} for fn, g in p.empty_gives],
                           'partial': p.partial}, ensure_ascii=False, indent=1))
@@ -830,6 +900,8 @@ def cmd_prove(res, path, show_open=False, as_json=False):
         head = f"{f}:{o.node.line}:{o.node.col}: COUNTER {KIND_WORD.get(o.kind, o.kind)}: {o.what} — fails for {o.fn}({o.model})"
         if o.confirmed:
             head += f"\n    confirmed — running it traps: {o.confirmed}"
+        elif o.other_trap:
+            head += f"\n    not confirmed — different trap: {o.other_trap}"
         elif o.confirmed is False:
             head += "\n    not confirmed — running it does not trap (the input may overflow first, or this prover is wrong)"
         print(head)
@@ -869,6 +941,12 @@ def main(argv=None):
         print(USAGE)
         return 0
     cmd, a = a[0], a[1:]
+    if cmd == 'simulate':
+        from .simulate import main as simulate
+        return simulate(a)
+    if cmd == 'challenge':
+        from .challenge import main as challenge
+        return challenge(a)
     if cmd == 'spec':
         if not a:
             print(open(os.path.join(ROOT, 'SPEC.md'), encoding='utf-8').read())
@@ -915,7 +993,7 @@ def main(argv=None):
         drops = [a[i + 1] for i, x in enumerate(a) if x == '--drop' and i + 1 < len(a)]
         return cmd_replace(a[0], a[1], base=a[a.index('--base') + 1] if '--base' in a else None,
                            dry='--dry' in a, allow_errors='--allow-errors' in a, drops=drops, as_json='--json' in a,
-                           strength='--strength' in a)
+                           strength='--strength' in a, accept='--accept-change' in a)
     if cmd not in ('check', 'run', 'build', 'trust', 'card', 'weak', 'prove') or not a:
         print(USAGE, file=sys.stderr)
         return 2
@@ -932,7 +1010,13 @@ def main(argv=None):
             return 1
         cmd_card(res.ck, path)
         return 0
-    res = analyse(path)
+    cases = None
+    if cmd == 'check' and '--cases' in a:
+        if a[-1] == '--cases':
+            print('--cases needs a directory', file=sys.stderr)
+            return 2
+        cases = a[a.index('--cases') + 1]
+    res = analyse(path, cases=cases)
     if cmd in ('check', 'trust', 'prove'):
         run_proofs(res)
     if cmd == 'prove':
@@ -951,13 +1035,23 @@ def main(argv=None):
         return 0
     if cmd == 'trust':
         wit = None
+        if a[-1] == '--witness':
+            print('--witness needs a file', file=sys.stderr)
+            return 2
         if res.ok and '--witness' in a:
             wit = apply_witness(res, a[a.index('--witness') + 1])
+            res.witness_errors = wit.diags
+        strict_fail = '--strict' in a and not getattr(res, 'witness_ok', False)
+        if strict_fail:
+            if wit and res.ok:
+                res.diags.extend(wit.diags)
+            res.ok = False
+            res.diags.append(Diag('E-WITNESS', path, 1, 1, 'strict trust requires a passing independent witness'))
         if as_json or not res.ok:
             report(res, as_json)
-            return 0 if res.ok else 1
-        cmd_trust(res, path, wit)
-        return 0
+        else:
+            cmd_trust(res, path, wit)
+        return 0 if res.ok else 1
     if not res.ok:
         report(res, False)
         return 1

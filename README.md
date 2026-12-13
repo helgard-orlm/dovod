@@ -68,6 +68,22 @@ $ dovod trust tests/bad/evidence.dv
     - fast_inv_sqrt: "..."  -> affects: norm, main
 ```
 
+### Test an edit and reproduce failures
+
+Run from the repository root. The first three commands demonstrate deliberate failures.
+
+```sh
+bin/dovod prove tests/evidence/divide.dv
+bin/dovod challenge tests/evidence/divide.dv count --save build/count-cases
+bin/dovod check tests/evidence/divide.dv --cases build/count-cases
+bin/dovod simulate tests/evidence/sim.dv tests/evidence/full.json
+bin/dovod simulate tests/evidence/net.dv tests/evidence/net.json
+```
+
+For automated edits, `replace --dry` reports changed obligations and replays displaced examples.
+Review the differences before using `--accept-change`. Use `trust FILE --witness W.dv --strict`
+to require a matching, passing witness. [The tools guide](SPEC.md#tools) describes the limits.
+
 ### What "checked" means — and what it does not
 
 Examples written by the same author as the code catch slips and forgotten cases. They do **not** catch a

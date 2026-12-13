@@ -1,0 +1,5 @@
+fn main() uses io, fs_read, fs_write {
+  print(or_else(read_file("data"), "missing"))
+  print(show(write_file("data", "new")))
+  print(or_else(read_file("data"), "missing"))
+}

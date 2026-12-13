@@ -1,0 +1,11 @@
+fn positive(x: Int) -> Int
+  need x > 0
+  ex positive(1) == 1
+{ return x }
+
+fn pick(x: Int) -> Int
+  give out > 0
+  ex pick(1) == 1
+{ return or_else(some(x), positive(x)) }
+
+fn main() uses io { print(show(pick(0))) }

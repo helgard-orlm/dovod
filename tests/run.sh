@@ -250,5 +250,6 @@ else echo "FAIL: build of tests/ui/window.dv --ui window"; fail=1; fi
 rm -f "$t"/w "$t"/w.png; rmdir "$t"
 DOVOD_PROOFS=0 bin/dovod check tests/strength_mem.dv 2>&1 | grep -q "notice 10 of 10" || { echo "FAIL: strength_mem.dv: memory-hungry mutant not stopped"; fail=1; }
 sh tests/agent.sh >/dev/null || { echo "FAIL: tests/agent.sh (run it for details)"; fail=1; }
+python3 tests/evidence/run.py || { echo "FAIL: evidence tests"; fail=1; }
 [ $fail = 0 ] && echo "all tests passed"
 exit $fail

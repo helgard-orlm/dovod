@@ -394,7 +394,48 @@ class Every:
         return True
 
 
-def cmd_replace(path, new_path, base=None, dry=False, allow_errors=False, drops=(), as_json=False, strength=False):
+def evidence_clauses(f):
+    n = f.node
+    return {'ex': [e.src for e in n.exs], 'give': [e.src for e in n.gives],
+            'need': [e.src for e in n.needs], 'uses': sorted(f.uses),
+            'assume': [n.assume[0]] if n.assume else []}
+
+
+def compare_evidence(path, old_src, before, after, touched):
+    """The candidate is still installed in cli.OVERRIDE. Replay displaced tests
+    against that candidate, using fresh syntax trees, never old type annotations."""
+    from . import cli
+    changes, risks, replay, skipped = [], [], {}, []
+    if not before.fns or not after.fns:
+        return {'changes': [], 'risks': [], 'replayed': 0, 'skipped': ['missing syntax tree']}
+    for name in sorted(touched & before.ck.fns.keys() & after.ck.fns.keys()):
+        old, new = before.ck.fns[name], after.ck.fns[name]
+        was, now = evidence_clauses(old), evidence_clauses(new)
+        for key in was:
+            removed = sorted(set(was[key]) - set(now[key]))
+            added = sorted(set(now[key]) - set(was[key]))
+            for sign, values in [('-', removed), ('+', added)]:
+                changes.extend(f'{name}: {sign}{key} {v}' for v in values)
+            if (key in ('ex', 'give') and removed) or (key in ('need', 'uses', 'assume') and added):
+                risks.append(f'{name}: changed {key}')
+        if was['ex'] and (old.ret != new.ret or [t for _, t in old.params] != [t for _, t in new.params] or new.uses):
+            skipped.append(name + ': incompatible signature')
+        elif set(was['ex']) - set(now['ex']):
+            replay[name] = set(was['ex']) - set(now['ex'])
+    count = 0
+    if replay and not (before.ok and after.ok):
+        skipped.append('baseline or candidate failed check')
+    elif replay:
+        extra = {n.name: [e for e in n.exs if e.src in replay[n.name]]
+                 for n in parse(old_src, path) if n.k == 'Fn' and n.name in replay}
+        trial = cli.analyse(path, probe=set(extra), extra=extra)
+        count = sum(1 for fn, ex, _ in getattr(trial, 'outcomes', {}).values()
+                    if fn in replay and ex.src in replay[fn])
+        risks.extend('old example: ' + d.msg for d in trial.diags)
+    return dict(changes=changes, risks=risks, replayed=count, skipped=skipped)
+
+
+def cmd_replace(path, new_path, base=None, dry=False, allow_errors=False, drops=(), as_json=False, strength=False, accept=False):
     from . import cli
     old_src = open(path, encoding='utf-8').read()
     cur = sha(old_src)
@@ -425,6 +466,7 @@ def cmd_replace(path, new_path, base=None, dry=False, allow_errors=False, drops=
                 if g.calls & touched:
                     near.add(g.name)
             cli.run_proofs(after, only=near)
+        evidence = compare_evidence(path, old_src, before, after, touched)
         new_items = after.ck.items if after.ck else []
     finally:
         cli.OVERRIDE.pop(real, None)
@@ -441,7 +483,7 @@ def cmd_replace(path, new_path, base=None, dry=False, allow_errors=False, drops=
         keys = ('status', 'passed', 'examples', 'hit', 'blocks', 'rests_on')
         if n in touched or any(fa[k] != fb[k] for k in keys):
             if all(fa[k] == fb[k] for k in keys):
-                changes.append(f"{n}: unchanged — {status_line(fa)}")
+                changes.append(f"{n}: same check counts — {status_line(fa)}")
             else:
                 changes.append(f"{n}: {status_line(fb)}\n    -> {status_line(fa)}")
         pd = fa.get('proof')
@@ -458,8 +500,16 @@ def cmd_replace(path, new_path, base=None, dry=False, allow_errors=False, drops=
             add, rem = [u for u in ma if u not in mb], [u for u in mb if u not in ma]
             changes.append("effects of the program: " + ', '.join(
                 [f"+{u} ({after.ck.effect_doc.get(u, '')})" for u in add] + [f"-{u}" for u in rem]))
-    ok = after.ok
-    write = not dry and (ok or allow_errors)
+    changes.extend(evidence['changes'])
+    changes.extend('replay skipped: ' + item for item in evidence['skipped'])
+    if evidence['replayed']:
+        changes.append(f"replayed {evidence['replayed']} displaced example(s)")
+    changes.extend(evidence['risks'])
+    blocked = bool(evidence['risks']) and not accept
+    if blocked:
+        changes.append('review the difference and use --accept-change for an intentional change')
+    ok = after.ok and not blocked
+    write = not dry and not blocked and (ok or allow_errors)
     new_sha = sha(text)
     if write:
         tmp = path + '.dovod-tmp'
@@ -479,7 +529,7 @@ def cmd_replace(path, new_path, base=None, dry=False, allow_errors=False, drops=
 
     if as_json:
         print(json.dumps({'written': write, 'dry': dry, 'ok': ok, 'sha': (new_sha if write else cur)[:16],
-                          'plan': plan, 'before': summary(before), 'after': summary(after),
+                          'evidence': evidence, 'plan': plan, 'before': summary(before), 'after': summary(after),
                           'errors': [dict(d.to_dict(), function=owner_of(new_items, d)) for d in after.diags],
                           'new_warnings': [d.to_dict() for d in new_warns], 'changes': changes, 'hints': hints},
                          ensure_ascii=False, indent=1))
@@ -510,6 +560,8 @@ def cmd_replace(path, new_path, base=None, dry=False, allow_errors=False, drops=
             print("  " + h)
     if dry:
         print("dry run: nothing written")
+    elif blocked:
+        print("NOT written: previous evidence changed")
     elif write:
         print(f"written; file sha256 now {new_sha[:16]}" + ("" if ok else "  (WITH ERRORS: --allow-errors)"))
     else:

@@ -1,0 +1,8 @@
+fn count(x: Int) -> Int
+  need x >= 0
+  ex count(1) == 5
+{
+  let m = {0: 10, x: 20}
+  return 10 / (len(m) - 1 + x)
+}
+fn main() uses io { print(show(count(0))) }

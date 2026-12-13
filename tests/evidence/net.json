@@ -1,0 +1,1 @@
+{"fixture":"fake.dv","mocks":{"web_fetch":"offline"},"expect_stdout":"offline\n"}
