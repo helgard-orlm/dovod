@@ -86,7 +86,18 @@ bin/dovod check tests/vacuous/b_meaningful.dv >/dev/null 2>&1 || { echo "FAIL: a
 DOVOD_CFLAGS="-fsanitize=address,undefined -g" bin/dovod check tests/regress_glm_review.dv >/dev/null 2>&1 || { echo "FAIL: regress_glm_review.dv"; fail=1; }
 bin/dovod trust tests/witness_shell/t.dv --witness tests/witness_shell/w.dv | grep -q "double    self-checked" || { echo "FAIL: shell witness counted"; fail=1; }
 # exam solutions that were committed as passing (a fresh, uncommitted run may hold a model's failures)
-for f in $(git ls-files 'exam/runs/*/*/solution.dv'); do bin/dovod check "$f" >/dev/null 2>&1 || { echo "FAIL (exam solution regressed): $f"; fail=1; }; done
+# Keep the same set in exported source trees, where there is no Git index.
+if [ ! -s tests/exam-solutions.txt ]; then
+  echo "FAIL: missing or empty tests/exam-solutions.txt"; fail=1
+else
+  if [ -e .git ]; then
+    tracked=$(git ls-files 'exam/runs/*/*/solution.dv') && [ "$tracked" = "$(cat tests/exam-solutions.txt)" ] ||
+      { echo "FAIL: refresh tests/exam-solutions.txt from tracked exam solutions"; fail=1; }
+  fi
+  while IFS= read -r f; do
+    bin/dovod check "$f" </dev/null >/dev/null 2>&1 || { echo "FAIL (exam solution regressed): $f"; fail=1; }
+  done < tests/exam-solutions.txt
+fi
 # 0.4: Map, sort, multi-variant arms
 out=$(DOVOD_CFLAGS="-fsanitize=address,undefined -g" bin/dovod run tests/maps.dv 2>&1)
 echo "$out" | grep -q "ERROR\|runtime error\|LeakSanitizer" && { echo "FAIL: sanitizer report in maps.dv"; fail=1; }

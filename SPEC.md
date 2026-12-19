@@ -148,6 +148,10 @@ the prover which variants can arrive, and a `trap` in the arms it rules out is p
 helper (with its examples) when a `need` has to say "only these variants". Each claim ends up **proved**, **counterexample** (an input that breaks it —
 `dovod prove` runs that input and says "confirmed" when the matching check traps at the expected site) or **open** (true or not, the
 prover could not tell). Counterexamples are mostly a missing `need`: say which inputs a function accepts.
+Replay uses up to 100000 loop/call steps per case. For up to 16 uncertain divisions with
+input-dependent divisors, `prove` also tries the solver's candidate input. It reports a
+counterexample only if execution reaches that division and traps there. Text examples preserve
+UTF-8 and use `from_byte` for bytes outside valid UTF-8 sequences.
 `W-GIVE-FAILS` — the body can break its own `give`; `W-EMPTY-GIVE` — a `give` that holds whatever the body
 returns (`give out == true or out == false`) says nothing. `trust` shows `proved/claims` per function.
 The contents of a Text or List are followed through literals, `push`, `pop`, `xs[i] = v`, `+`, `slice` and

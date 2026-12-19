@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 from . import cli
-from .syntax import lex
+from .syntax import lex, text_literal
 
 
 class Trials(cli.ProofProbe):
@@ -84,8 +84,7 @@ def boundaries(f, ck):
                 continue
             out = hints[arg.name]
             if rhs.k == 'Str' and arg.ty == 'Text' and not length and len(rhs.v) <= 256:
-                out.append('"' + ''.join(f'\\x{ord(c):02x}' if ord(c) < 32 else
-                                         '\\' + c if c in '"\\' else c for c in rhs.v) + '"')
+                out.append(text_literal(rhs.v))
                 continue
             if rhs.k == 'Int':
                 n = rhs.v
@@ -141,7 +140,14 @@ def case(name, call, void):
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(prog='dovod challenge')
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            if '--json' in argv:
+                print(json.dumps({'ok': False, 'error': message}, ensure_ascii=False))
+                self.exit(2)
+            super().error(message)
+
+    ap = Parser(prog='dovod challenge')
     ap.add_argument('file', type=Path)
     ap.add_argument('function', nargs='?')
     ap.add_argument('--total', action='store_true', help='run boundary cases only for functions marked total')

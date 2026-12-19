@@ -871,11 +871,12 @@ def total_line(res):
 
 class ProofProbe(set):
     locations = True
+    bounded = True
 
 
 def confirm(res, path, p, obs):
     """Run each counterexample that can be written as literals: only the matching trap confirms it."""
-    obs = [o for o in obs if o.status == 'refuted' and o.args is not None
+    obs = [o for o in obs if (o.status == 'refuted' or o.candidate is not None) and o.args is not None
            and not res.ck.fns[o.fn].uses and o.fn != 'main']
     if not obs:
         return
@@ -895,14 +896,12 @@ def confirm(res, path, p, obs):
         r = analyse(pf, probe=ProofProbe(names))
         if r.ck is None or any(d.code not in ('E-EXAMPLE', 'E-VACUOUS') for d in r.diags):
             return                      # the probe did not build: leave them unconfirmed
-        trapped = {}
-        for d in r.diags:
-            if d.code == 'E-EXAMPLE' and 'trapped' in d.msg:
-                m = re.search(r'`(dvprobe\d+)\(\)', d.msg)
-                if m:
-                    trapped[m.group(1)] = d.msg.split(' — ', 1)[1] if ' — ' in d.msg else 'trap'
+        trapped = {fn: r.traps.get(i, "") for i, (fn, _, _) in r.outcomes.items()}
+        changed = False
         for name, o in names.items():
-            msg = trapped.get(name, '')
+            if name not in trapped:
+                continue
+            msg = trapped[name]
             site = f"{o.fn}:{o.node.line}:{o.node.col}"
             if o.clause:
                 owner = o.fn if o.kind == 'give' else o.node.name
@@ -915,10 +914,17 @@ def confirm(res, path, p, obs):
                     match = match and msg.startswith("division by zero")
                 if o.kind == 'overflow':
                     match = match and msg.startswith("integer overflow")
+            if o.candidate is not None:
+                if not match:
+                    continue
+                o.model, o.status = o.candidate, 'refuted'
+                changed = True
             o.confirmed = msg if match else False
-            if msg and not match:         # the run stops earlier: this input says nothing about the claim
-                o.other_trap, o.status = msg, 'open'
-        if any(o.other_trap for o in obs):
+            if not match:
+                # An earlier trap or a successful run cannot establish this failure.
+                o.other_trap, o.status = msg or None, 'open'
+                changed = True
+        if changed:
             p.total = p.totals()         # regenerate reasons after a verdict changes
     finally:
         OVERRIDE.pop(pf, None)

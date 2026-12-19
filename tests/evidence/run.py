@@ -35,8 +35,51 @@ def proof():
     checked = data('challenge', review, '--total')
     assert checked['total_functions'] == ['positive', 'use_it'], checked
     assert checked['tested'] == checked['passed'] > 0 and checked['rejected'] > 0, checked
-    run('challenge', review, 'size', '--total', code=2)
+    refused = data('challenge', review, 'size', '--total', code=2)
+    assert not refused['ok'] and 'total' in refused['error'], refused
     assert 'size(-1)' in run('challenge', review, 'size', code=1)
+    put('paths.dv', '''fn loopcut(i: Int) -> Int
+  need i <= 3
+  ex loopcut(1) == 1
+{
+  while i >= 0 and len(trim(slice("abc", 0, i))) > 0 { return i }
+  return 1 / (i + 1)
+}
+fn postcut(i: Int) -> Int
+  need i <= 3
+  give len(trim(slice("abc", 0, i))) >= out
+  ex postcut(2) == 0
+{ return 1 / (i + 1) }
+fn sibling(i: Int) -> Int
+  need i <= 3
+  ex sibling(1) == 1
+{ return max(len(trim(slice("abc", 0, i))), 1 / (i + 1)) }
+''')
+    paths = data('prove', 'paths.dv', '--total')
+    div = {c['fn']: c for c in paths['claims'] if c['kind'] == 'div'}
+    for fn in ('loopcut', 'postcut'):
+        assert div[fn]['confirmed'] and div[fn]['input'] == 'i=-1', paths
+        assert paths['total'][fn], paths
+    assert div['sibling']['status'] != 'proved', paths
+    put('bytes.dv', '''fn mark(xs: List[Text], i: Int) -> Int
+  need i >= 0 and i < len(xs) and i == 0
+  give out == 0
+  ex mark(["abc"], 0) == 0
+{
+  if xs[i] == "ёж" { return 1 }
+  return 0
+}
+fn raw(t: Text) -> Int
+  give out == 0
+  ex raw("abc") == 0
+{
+  if len(t) == 1 and byte(t, 0) == 255 { return 1 }
+  if len(t) == 91 and byte(t, 90) == 65 { return 2 }
+  return 0
+}
+''')
+    hits = [c['input'] for c in data('prove', 'bytes.dv')['claims'] if c['confirmed']]
+    assert len(hits) == 3 and any('ёж' in x for x in hits) and 't=from_byte(255)' in hits, hits
     for name, kind in [('divide', 'div'), ('lazy', 'give')]:
         claims = data('prove', HERE / (name + '.dv'))['claims']
         bad = [x for x in claims if x['status'] == 'refuted']
@@ -195,6 +238,11 @@ fn width(xs: List[Int]) -> Int
     r = data('challenge', 'edge.dv', '--limit', '1', code=1)
     assert r['tested_by_function'] == {'edge': 1, 'named': 1, 'width': 1}, r
     assert r['failures'][0]['call'] == 'edge(41, -51)', r
+    put('fair.dv', ''.join(f'fn same{i}(x: Int, y: Int) -> Bool\n  ex same{i}(37,37)\n'
+                           '{ return x == y }\n' for i in range(17)))
+    fair = data('challenge', 'fair.dv', code=2)
+    assert fair['tested'] == 1024 and not fair['skipped'] and len(fair['truncated']) == 17, fair
+    assert set(fair['tested_by_function'].values()) == {60, 61}, fair
     src = (HERE / 'divide.dv').read_text()
     put('p.dv', src)
     for _ in range(2):

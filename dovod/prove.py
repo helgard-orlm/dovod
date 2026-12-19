@@ -28,6 +28,8 @@ How (so the claims stay honest):
 import itertools
 import time
 
+from .syntax import text_literal
+
 try:
     import z3
 except ImportError:          # the prover is optional
@@ -75,6 +77,7 @@ class Ob:
         self.status, self.model, self.exact = None, None, False
         self.other_trap = self.clause = None
         self.trivial, self.args, self.confirmed = False, None, None
+        self.candidate = None
         self.hidden = []
         self.contract = False        # inside a `need` / `give`: counted only for `total`
 
@@ -322,6 +325,7 @@ class Prover:
 
     def local_fact(self, path, goal):
         """A relation to operands holds only where those operands were evaluated."""
+        self.ordered.add(len(self.facts))  # sibling operands may run first
         self.facts.append(z3.Implies(path.here(), goal))
 
     def know(self, path, goal):
@@ -439,6 +443,7 @@ class Prover:
             late = deadline is not None and time.time() > deadline + REST_BUDGET
             if ob.trivial or not late and self.solve(_plain(conds), goal, nf, ms=QUICK_MS, hidden=ob.hidden)[0] == 'proved':
                 ob.status = 'proved'
+        probes_left = 16
         for obs, extra in ((main, 0), (rest, REST_BUDGET)):
             for ob in obs:
                 if ob.status is not None:
@@ -455,6 +460,15 @@ class Prover:
                 if ob.status == 'refuted':
                     ob.args = self.literals(m, ob.fn)
                     ob.model = self.describe(m, ob.fn)
+                elif m is not None and probes_left and ob.kind == 'div' and not ob.contract:
+                    # The path may depend on a loop while the divisor is fixed
+                    # by inputs. Only a matching trap can confirm this guess.
+                    names = _free_names(goal)
+                    if names and names <= self.inputs:
+                        ob.args = self.literals(m, ob.fn)
+                        if ob.args is not None:
+                            ob.candidate = self.describe(m, ob.fn)
+                            probes_left -= 1
 
     def describe(self, m, fn):
         """Show the counterexample in terms of the function's parameters."""
@@ -523,8 +537,19 @@ class Prover:
                 return None
             c = self.contents(s)
             if ty == 'Text':
-                bs = [m.eval(self.read(c, z3.IntVal(i)).z, model_completion=True).as_long() for i in range(min(n, 64))]
-                return '"' + ''.join(_char(b) for b in bs) + 'x' * (n - len(bs)) + '"'
+                # Preserve observed bytes even far past the start of the input.
+                bs = bytearray(b'x' * n)
+                # xs[i] may be reconstructed at xs[0] when i=0.
+                if depth:
+                    for j in range(min(n, 64)):
+                        self.read(c, z3.IntVal(j))
+                for value, at in c.memo.values():
+                    i = m.eval(at, model_completion=True).as_long()
+                    if 0 <= i < n:
+                        b = m.eval(value.z, model_completion=True).as_long()
+                        if 0 <= b <= 255:
+                            bs[i] = b
+                return _text_expr(bs)
             if isinstance(ty, tuple) and ty[0] == 'List':
                 out = []
                 for i in range(n):
@@ -1441,7 +1466,11 @@ class Prover:
             return Sym('coll', 'Text', z=z3.IntVal(1), cont=Cont('lit', [args[0]], BYTE))
         if name == 'trim' and args and args[0].kind == 'coll':
             r = self.fresh('Text', 'trim')
-            self.local_fact(path, r.z <= args[0].z)
+            # A hypothetical slice (loop invariant, empty-give probe) can
+            # have negative length. A fresh result must never rule out such
+            # an input: the slice check itself decides whether it can run.
+            length = args[0].z
+            self.local_fact(path.plus(length >= 0), r.z <= length)
             return r
         if name == 'split' and args:
             r = self.fresh(ty, 'split')
@@ -1519,12 +1548,21 @@ def elem_type(ty):
     return ty[1] if isinstance(ty, tuple) and ty[0] == 'List' else None
 
 
-def _char(b):
-    """A byte of a counterexample inside a Dovod text literal (a byte no claim looks at may be anything)."""
-    if b > 126:
-        return 'x'
-    c = chr(b)
-    return '\\' + c if c in '"\\' else c if b >= 32 else f"\\x{b:02X}"
+def _text_expr(bs):
+    """A Text can contain arbitrary bytes, including incomplete UTF-8 sequences."""
+    text = bs.decode('utf-8', 'surrogateescape')
+    parts, start = [], 0
+    for i, ch in enumerate(text):
+        if 0xdc80 <= ord(ch) <= 0xdcff:
+            if i > start:
+                parts.append(text_literal(text[start:i]))
+            parts.append(f'from_byte({ord(ch) - 0xdc00})')
+            start = i + 1
+    if start < len(text) or not parts:
+        parts.append(text_literal(text[start:]))
+    if len(parts) > 128:
+        return None  # avoid deeply nested concatenations
+    return ' + '.join(parts)
 
 
 INLINE_MAX = 40     # statements: a helper this small, with no loop, is looked into instead of being a black box

@@ -115,6 +115,12 @@ ESC = {'n': '\n', 't': '\t', 'r': '\r', '\\': '\\', '"': '"', '0': '\0'}
 CHR_MANY = re.compile(r"'((?:[^'\\\n]|\\.){2,})'")
 
 
+def text_literal(value):
+    """Encode Unicode with the escapes accepted by Dovod's lexer."""
+    return '"' + ''.join(f'\\x{ord(c):02x}' if ord(c) < 32 or ord(c) == 127 else
+                         '\\' + c if c in '"\\' else c for c in value) + '"'
+
+
 def chr_many_diag(lit, file, line, col):
     """`'ab'`, `'\\\\'`: a character literal with more than one character inside."""
     units = re.findall(r'\\.|.', lit[1:-1])
