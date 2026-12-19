@@ -127,7 +127,12 @@ static inline int64_t dv_neg(int64_t a, const char* loc) { if (a == INT64_MIN) d
 static inline int64_t dv_abs_i(int64_t a, const char* loc) { return a < 0 ? dv_neg(a, loc) : a; }
 static inline int64_t dv_min_i(int64_t a, int64_t b) { return a < b ? a : b; }
 static inline int64_t dv_max_i(int64_t a, int64_t b) { return a > b ? a : b; }
-static inline int64_t dv_trunc(double x, const char* loc) { if (!(x > -9.2233720368547e18 && x < 9.2233720368547e18)) dv_trap("trunc: Float does not fit Int", loc); return (int64_t)x; }
+static inline int64_t dv_trunc(double x, const char* loc) {
+    // Both powers of two are exact. INT64_MAX rounded to double is already 2^63.
+    if (!(x >= -9223372036854775808.0 && x < 9223372036854775808.0))
+        dv_trap("trunc: Float does not fit Int", loc);
+    return (int64_t)x;
+}
 
 // ---- text
 static dv_text dv_text_new(const char* p, int64_t n) { dv_text r; r.n = n; r.p = dv_alloc((size_t)n + 1); if (n) memcpy(r.p, p, (size_t)n); r.p[n] = 0; return r; }

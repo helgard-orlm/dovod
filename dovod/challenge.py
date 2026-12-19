@@ -64,6 +64,77 @@ def candidates(pools):
     yield from itertools.product(*pools)
 
 
+def boundaries(f, ck):
+    """Prefer simultaneous entry bounds. These are sample hints, never proof facts."""
+    hints = {name: [] for name, _ in f.params}
+    todo = list(reversed(f.node.needs))
+    while todo:
+        e = todo.pop()
+        if e.k != 'Bin':
+            continue
+        if e.op in ('and', 'or'):
+            todo.extend((e.r, e.l))
+            continue
+        if e.op not in ('==', '!=', '<', '>', '<=', '>='):
+            continue
+        for lhs, rhs, sign in ((e.l, e.r, 1), (e.r, e.l, -1)):
+            length = lhs.k == 'Call' and lhs.name == 'len'
+            arg = lhs.args[0] if length else lhs
+            if arg.k != 'Name' or arg.name not in hints:
+                continue
+            out = hints[arg.name]
+            if rhs.k == 'Str' and arg.ty == 'Text' and not length and len(rhs.v) <= 256:
+                out.append('"' + ''.join(f'\\x{ord(c):02x}' if ord(c) < 32 else
+                                         '\\' + c if c in '"\\' else c for c in rhs.v) + '"')
+                continue
+            if rhs.k == 'Int':
+                n = rhs.v
+            elif rhs.k == 'Un' and rhs.op == '-' and rhs.e.k == 'Int':
+                n = -rhs.e.v
+            else:
+                continue
+            step = sign * (-1 if e.op.startswith('<') else 1)
+            for v in ((n + step, n, n - step) if e.op in ('<', '>', '!=') else (n, n + step, n - step)):
+                if not length and arg.ty == 'Int' and -2**63 <= v < 2**63:
+                    out.append(str(v) if v != -2**63 else '(-9223372036854775807 - 1)')
+                elif length and 0 <= v <= 32:
+                    if arg.ty == 'Text':
+                        out.append('"' + 'a' * v + '"')
+                    elif isinstance(arg.ty, tuple) and arg.ty[0] == 'List':
+                        el = samples(arg.ty[1], [], ck)
+                        if el and len(el[0]) * v <= 512:
+                            out.append('[' + ', '.join([el[0]] * v) + ']')
+    return hints
+
+
+def distinct_cases(pools, limit):
+    seen = set()
+    for args in candidates(pools):
+        if args not in seen:
+            seen.add(args)
+            yield args
+            if len(seen) == limit:
+                return
+
+
+def distribute(groups, budget):
+    """One case per function per round. Report any work cut off by the global cap."""
+    pending = list(groups)
+    while pending:
+        more = []
+        for f, stream in pending:
+            args = next(stream, None)
+            if args is None:
+                continue
+            if budget:
+                yield f, args
+                budget -= 1
+                more.append((f, stream))
+            else:
+                yield f, None
+        pending = more
+
+
 def case(name, call, void):
     stmt = call if void else 'let _result = ' + call
     return f'fn {name}() -> Bool\n  ex {name}()\n{{\n  {stmt}\n  return true\n}}\n'
@@ -95,14 +166,14 @@ def main(argv):
         selected = {name for name, why in r.proof.total.items() if not why}
     src = a.file.read_text(encoding='utf-8')
     lines = src.splitlines()
-    trials, skipped = {}, []
+    trials, skipped, groups, truncated = {}, [], [], []
     for f in r.ck.fns.values():
         n = f.node
         if n.file != path or f.uses or n.extern or f.name == 'main' or (a.function and f.name != a.function):
             continue
         if selected is not None and f.name not in selected:
             continue
-        if n.module or len(trials) >= 1024:
+        if n.module:
             skipped.append(f.name)
             continue
         numbers = []
@@ -110,20 +181,19 @@ def main(argv):
             if tok.kind == 'int':
                 numbers.extend(str(i) for v in (tok.val, -tok.val)
                                for i in (v, v-1, v+1) if abs(i) < 2**63)
-        pools = [samples(t, numbers, r.ck) for _, t in f.params]
+        hints = boundaries(f, r.ck)
+        pools = [list(dict.fromkeys(hints[key] + samples(t, numbers, r.ck))) for key, t in f.params]
         if not all(pools):
             skipped.append(f.name)
             continue
-        seen = set()
-        for args in candidates(pools):
-            if args in seen:
-                continue
-            seen.add(args)
-            call = f"{f.name}({', '.join(args)})"
-            name = 'dvcase' + hashlib.sha256(call.encode()).hexdigest()[:16]
-            trials[name] = (f.name, call, case(name, call, f.ret == 'Void'))
-            if len(seen) == a.limit or len(trials) >= 1024:
-                break
+        groups.append((f, distinct_cases(pools, a.limit)))
+    for f, args in distribute(groups, 1024):
+        if args is None:
+            truncated.append(f.name)
+            continue
+        call = f"{f.name}({', '.join(args)})"
+        name = 'dvcase' + hashlib.sha256(call.encode()).hexdigest()[:16]
+        trials[name] = (f.name, call, case(name, call, f.ret == 'Void'))
     if not trials:
         if a.total:
             ap.error('no eligible function marked total for this selection')
@@ -137,11 +207,11 @@ def main(argv):
         cli.report(run, a.json)
         return 2
     failures, rejected, limited, passed = {}, 0, 0, 0
-    exercised = set()
+    coverage = {f.name: 0 for f, _ in groups}
     for i, (name, _, ok) in run.outcomes.items():
         fn, call, body = trials[name]
         if ok:
-            exercised.add(fn)
+            coverage[fn] += 1
             passed += 1
             continue
         msg = run.traps.get(i, '')
@@ -151,7 +221,7 @@ def main(argv):
         if msg.endswith('(at budget)') or msg.endswith('(at mutant)'):
             limited += 1
             continue
-        exercised.add(fn)
+        coverage[fn] += 1
         # Keep the first small reproducer for each failing site.
         key = (fn, msg.rpartition(' (at ')[2])
         if key in failures:
@@ -169,10 +239,11 @@ def main(argv):
                 if dest.is_symlink() or dest.read_text(encoding='utf-8') != data:
                     ap.error(f'refusing to overwrite {dest}')
             item['saved'] = str(dest)
-    skipped.extend(sorted({fn for fn, _, _ in trials.values()} - exercised))
+    skipped.extend(sorted(fn for fn, count in coverage.items() if not count))
     tested = len(trials) - rejected - limited
     result = dict(tested=tested, passed=passed, rejected=rejected, limited=limited,
-                  skipped=skipped, failures=list(failures.values()))
+                  skipped=skipped, failures=list(failures.values()), tested_by_function=coverage,
+                  truncated=truncated)
     if a.total:
         result['total_functions'] = sorted({fn for fn, _, _ in trials.values()})
     if a.json:
@@ -183,7 +254,9 @@ def main(argv):
         print(f'{tested} tested, {passed} passed, {rejected} outside need, {limited} over budget')
         if skipped:
             print('skipped:', ', '.join(skipped))
+        if truncated:
+            print('global limit reached:', ', '.join(truncated))
         for item in failures.values():
             print(item['call'], '—', item['trap'])
             print(item.get('saved', item['example']))
-    return 1 if failures else (2 if limited or not tested or skipped else 0)
+    return 1 if failures else (2 if limited or not tested or skipped or truncated else 0)

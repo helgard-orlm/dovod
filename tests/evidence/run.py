@@ -133,7 +133,68 @@ fn probe(b: Bool) -> Bool
     assert (root / 'base.dv').read_text() == (root / 'other.dv').read_text()
 
 
+def ledger():
+    put('faith.dv', '''fn oracle(n: Int) -> Int
+  assume "unverified"
+{ return n }
+fn pre(n: Int) -> Int
+  need oracle(n) > 0
+  ex pre(1) == 1
+{ return n }
+fn post(n: Int) -> Int
+  give oracle(out) == n
+  ex post(1) == 1
+{ return n }
+fn via_example(n: Int) -> Int
+  ex via_example(1) == oracle(1)
+{ return n }
+fn indirect(n: Int) -> Int
+  ex indirect(1) == 1
+{ return via_example(n) }
+fn both(n: Int) -> Int
+  ex both(1) == oracle(1)
+{ return pre(n) }
+''')
+    rows = {r['name']: r for r in data('trust', 'faith.dv')['functions']}
+    for name, row in rows.items():
+        assert row['rests_on'] == ([] if name == 'oracle' else ['oracle']), row
+        assert row['example_only'] == (['oracle'] if name in ('via_example', 'indirect') else []), row
+    context = run('context', 'faith.dv', 'oracle')
+    for name in ('pre', 'post', 'via_example'):
+        assert f'in `{name}`' in context, context
+    assert 'also calls itself' not in run('context', 'faith.dv', 'pre')
+
+
+def conversion():
+    put('bounds.dv', '''fn convert(x: Float) -> Int
+  ex convert(-9223372036854775808.0) == (-9223372036854775807 - 1)
+  ex convert(9223372036854774784.0) == 9223372036854774784
+  ex convert(-1.75) == -1
+{ return trunc(x) }
+''')
+    run('check', 'bounds.dv')
+    for value in ('9223372036854775808.0', '-9223372036854777856.0'):
+        put('outside.dv', 'use "bounds.dv"\nfn main() uses io { print(show(convert(' + value + '))) }\n')
+        run('run', 'outside.dv', code=70)
+
+
 def challenge():
+    put('edge.dv', '''fn edge(x: Int, y: Int) -> Int
+  need 40 < x and y < -50
+  ex edge(42, -52) == 1
+{ return 1 / max(x - 41, -51 - y) }
+fn named(t: Text) -> Text
+  need t == "ok"
+  ex named("ok") == "ok"
+{ return t }
+fn width(xs: List[Int]) -> Int
+  need len(xs) == 3
+  ex width([1, 2, 3]) == 3
+{ return len(xs) }
+''')
+    r = data('challenge', 'edge.dv', '--limit', '1', code=1)
+    assert r['tested_by_function'] == {'edge': 1, 'named': 1, 'width': 1}, r
+    assert r['failures'][0]['call'] == 'edge(41, -51)', r
     src = (HERE / 'divide.dv').read_text()
     put('p.dv', src)
     for _ in range(2):
@@ -182,6 +243,8 @@ def simulate():
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     proof()
+    ledger()
+    conversion()
     editing()
     challenge()
     simulate()

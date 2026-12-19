@@ -113,6 +113,7 @@ class FnInfo:
         self.ret = node.ret
         self.uses = [u for u, _ in node.uses]
         self.calls = set()
+        self.runtime_calls = set()  # body and contracts, excluding examples
         self.used_effects = {}
 
 
@@ -1132,7 +1133,10 @@ class Checker:
             for eff in g.uses:
                 if eff in self.effects:
                     self.effect(e, eff)
-            if not self.pure_ctx:
+            if self.pure_ctx != 'ex':
+                f.runtime_calls.add(name)
+            # The required self-call in an example is not recursion.
+            if self.pure_ctx != 'ex' or name != f.name:
                 f.calls.add(name)
             if g.ret == 'Void' and not stmt:
                 self.err('E-TYPE', e, f"`{name}` returns nothing; it cannot be used as a value")

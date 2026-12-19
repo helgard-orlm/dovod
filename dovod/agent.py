@@ -77,6 +77,8 @@ def status_line(r):
         s += "; never ran: " + ', '.join(f"line {l} ({k})" for l, k in r['unreached'])
     if r['rests_on']:
         s += "; rests on assumed: " + ', '.join(r['rests_on'])
+    if r['example_only']:
+        s += "; examples only: " + ', '.join(r['example_only'])
     return s
 
 
@@ -480,7 +482,7 @@ def cmd_replace(path, new_path, base=None, dry=False, allow_errors=False, drops=
         if fb is None:
             changes.append(f"{n}: new — {status_line(fa)}")
             continue
-        keys = ('status', 'passed', 'examples', 'hit', 'blocks', 'rests_on')
+        keys = ('status', 'passed', 'examples', 'hit', 'blocks', 'rests_on', 'example_only')
         if n in touched or any(fa[k] != fb[k] for k in keys):
             if all(fa[k] == fb[k] for k in keys):
                 changes.append(f"{n}: same check counts — {status_line(fa)}")

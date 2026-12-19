@@ -97,7 +97,9 @@ Clauses sit between the signature and the body, one per line, any order:
 - `need <Bool expr>` — precondition over the parameters. Checked on every call.
 - `give <Bool expr>` — postcondition; must mention `out`. Checked on every return.
 - `assume "reason"` — "I could not example this; take it on faith because …". Allowed, but it is
-  reported forever, together with every function that depends on it.
+  reported forever, together with every function that depends on it. The ledger follows calls
+  through bodies, `need`, `give` and `ex`. In JSON, `rests_on` includes all reachable assumptions.
+  Its subset `example_only` lists those reached exclusively through examples.
 - `uses a, b` — effects (goes right after the signature).
 
 Rules:
@@ -251,6 +253,7 @@ neighbouring arguments have the same type. Built-ins take no labels.
 Operators, lowest to highest: `or` · `and` · `not` · `== != < <= > >=` (do not chain) · `+ -` ·
 `* / %` · unary `-`. `and`/`or` are lazy. `+` also joins two `Text` or two lists of the same type.
 `==` works structurally on every type. `<` works on `Int`, `Float`, `Text`.
+`trunc(x)` accepts finite Floats in [-2^63, 2^63) and rounds toward zero.
 Integer `/` truncates; division by zero (Int or Float) and Int overflow trap. Float overflow gives
 infinity (IEEE), it does not trap. `or_else(o, d)` computes `d` only when `o` is `none`.
 
@@ -353,10 +356,14 @@ Passing samples cannot establish totality. JSON lists the selected trial functio
 
 `challenge` calls pure functions defined in the program file. It tries small values, both Int
 limits, constants from each function and their neighbours, empty and repeated elements, and
-simple combinations across arguments. It samples records and variants to limited depth.
+simple combinations across arguments. It first tries simultaneous bounds from simple `need`
+comparisons, including integer limits, literal strings, and Text or List lengths up to 32.
+These hints can miss valid inputs. It samples records and variants to limited depth.
 A rejected entry `need` is counted separately. A failure inside the body, including a callee's
 `need`, is a finding. Search uses 64 inputs per function by default (1–512), up to 1024 total,
-and 100000 loop/call steps per case. Exit 0 means the sampled calls passed, 1 means a failure,
+and 100000 loop/call steps per case. Functions take turns until the global budget runs out.
+JSON reports accepted trials per function in `tested_by_function` and functions cut short
+by the global cap in `truncated`. Exit 0 means the sampled calls passed, 1 means a failure,
 2 indicates an incomplete search or invalid invocation. An explicit `--limit` controls sample size.
 
 `--save DIR` writes one small Dovod test per failing location. Use one directory per program.
@@ -403,8 +410,7 @@ network. Simulation is a testing tool for trusted project code. It does not sand
 
 (`with` became a keyword in 0.2.) Generics for user functions, closures, namespaces, a formatter, hand-written
 proofs (the prover's are automatic and stop at what it can show). Network, processes, files beyond read/write, Unicode text, JSON and dates are modules
-(`dovod modules`). Known gap: calls made only inside `ex`/`need`/`give` are not
-counted in the ledger's "rests on assumed".
+(`dovod modules`).
 
 Runtime traps (the complete list): failed `need`/`give` · Int overflow (`+ - *`, unary `-`, `abs`) ·
 division by zero (`/`, `%`; Int and Float) · index/slice out of range (`xs[i]`, `byte`, `slice`) · a missing Map key (`m[k]`) ·

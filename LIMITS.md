@@ -32,7 +32,7 @@ removes no check. So a prover bug costs a false promise, not silent damage.
 
 ## Known gaps
 
-- `assume` inside a chain of examples: calls made only inside `ex`/`need`/`give` are not counted in "rests on assumed".
+- Assumptions are tracked through all syntactic calls. Even a branch that never runs may appear as a dependency.
 - `self-checked` examples have the same author as the code. A misread task passes them. Use `--witness`.
 - The time limit (15 s in `check`, 60 s in `prove`) leaves claims "not tried" in large programs. They are never
   counted as proved, but the numbers can differ between a fast and a slow computer.

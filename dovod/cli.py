@@ -396,16 +396,28 @@ def analyse(path, run_examples=True, probe=None, trace=False, extra=None, cases=
                         res.warns.append(Diag('W-UNREACHED', r['file'], line, 1,
                                               f"no example ever runs this `{kind}` block of `{r['name']}`",
                                               "add an `ex` that reaches it"))
-    # transitive: which assumptions / untested code does each function rest on
+    # Propagate each assumption to its callers. An example anywhere along
+    # the path makes it evidence-only unless a runtime path also exists.
+    callers = {name: set() for name in rep}
     for f in ck.fns.values():
-        seen, stack = set(), [f.name]
+        for callee in f.calls:
+            callers[callee].add(f.name)
+        rep[f.name].update(rests_on=[], example_only=[])
+    for root in sorted(name for name, row in rep.items() if row['assume']):
+        seen, stack = set(), [(root, False)]
         while stack:
-            x = stack.pop()
-            if x in seen:
+            x, example = stack.pop()
+            if (x, example) in seen:
                 continue
-            seen.add(x)
-            stack.extend(ck.fns[x].calls)
-        rep[f.name]['rests_on'] = sorted(x for x in seen if rep[x]['assume'] and x != f.name)
+            seen.add((x, example))
+            for caller in callers[x]:
+                stack.append((caller, example or x not in ck.fns[caller].runtime_calls))
+        for name, example in seen:
+            if name == root or (example and (name, False) in seen):
+                continue
+            rep[name]['rests_on'].append(root)
+            if example:
+                rep[name]['example_only'].append(root)
     res.fns = [rep[f] for f in ck.fns]
     for d in ck.late:
         res.diags = [x for x in res.diags if (x.file, x.line, x.col) != (d.file, d.line, d.col)]
@@ -545,6 +557,8 @@ def cmd_trust(res, path, witness=None):
             notes.append(f"independent examples passed: {f['witness']}")
         if f['rests_on']:
             notes.append("rests on assumed: " + ', '.join(f['rests_on']))
+        if f['example_only']:
+            notes.append("examples only: " + ', '.join(f['example_only']))
         sg = f"{f['killed']}/{f['mutants']}" if f['mutants'] else '-'
         pd = f.get('proof')
         pf = f"{pd['proved']}/{pd['claims']}" if pd else '-'
