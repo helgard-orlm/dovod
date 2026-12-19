@@ -34,6 +34,10 @@ def leaky_branch():          # what a check proves in one branch is believed eve
     P.know = know
 
 
+def leaky_result():          # a result bound escapes the branch that computed it
+    P.local_fact = lambda self, path, goal: self.facts.append(goal)
+
+
 def stale_loop():            # a loop is believed to change nothing
     prove._mutated = lambda stmts, acc: acc
 

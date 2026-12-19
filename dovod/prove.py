@@ -111,6 +111,7 @@ class Prover:
         self.empty_gives = []        # gives that hold whatever the body does
         self.collect = []            # while a small helper is looked into: its (path, value) at each `return`
         self.inline_stack = []
+        self.expanding_needs = set()
         self.force_quiet = False     # a hypothetical evaluation: add no facts
         self.inline_ok = {}
         self.inline_memo = {}
@@ -318,6 +319,10 @@ class Prover:
             if kind != 'overflow':
                 self.strong.add(len(self.facts))
             self.know(path, goal)
+
+    def local_fact(self, path, goal):
+        """A relation to operands holds only where those operands were evaluated."""
+        self.facts.append(z3.Implies(path.here(), goal))
 
     def know(self, path, goal):
         self.passed.add(len(self.facts))
@@ -606,13 +611,13 @@ class Prover:
             self.param_syms[f.name] = syms
             path = Path([])
             self.cur_fn = f
+            self.pure = not f.uses and f.name != "main"
             for e in n.needs:
                 self.contract(e, env, path)          # what can trap in the need itself: for `total`
                 mark = len(self.obs)                 # the need ran without trapping, or the body never starts
                 c = self.cond(e, env, path)
                 del self.obs[mark:]
                 path = path.plus(c)
-            self.pure = not f.uses and f.name != 'main'
             self.empty_give_check(f, env, path)
             self.calls.setdefault(f.name, set())
             self.block(n.body, env, path, loop=None)
@@ -643,7 +648,8 @@ class Prover:
         for ob in self.obs + self.arith + self.inner:
             if ob.fn in why and ob.status != 'proved':
                 word = {'refuted': 'fails', 'skipped': 'not tried'}.get(ob.status, 'open')
-                why[ob.fn].append((ob.node, f"{word}: {ob.what}" + (f" — for {ob.fn}({ob.model})" if ob.model else '')))
+                example = f" — for {ob.fn}({ob.model})" if ob.status == 'refuted' and ob.model else ''
+                why[ob.fn].append((ob.node, f"{word}: {ob.what}" + example))
         for fn, s, st in self.loop_info:
             if fn in why and st != 'ends':
                 why[fn].append((s, 'this loop is not shown to end'))
@@ -720,7 +726,7 @@ class Prover:
                 nv = self.coll(cur.ty, cur.z - 1, self.contents(cur))
             elif c.name == 'remove':
                 n = self.fresh(cur.ty, 'rm')
-                self.facts.append(z3.And(n.z <= cur.z, n.z >= cur.z - 1))
+                self.local_fact(path, z3.And(n.z <= cur.z, n.z >= cur.z - 1))
                 nv = n
             else:
                 return env, path
@@ -791,7 +797,7 @@ class Prover:
                                    env, path)
             if base.kind == 'coll':           # a Map: set adds or replaces
                 n = self.fresh(base.ty, 'mset')
-                self.facts.append(z3.And(n.z >= base.z, n.z <= base.z + 1, n.z >= 1))
+                self.local_fact(path, z3.And(n.z >= base.z, n.z <= base.z + 1, n.z >= 1))
                 return self.assign(target.e, n, env, path)
         self.gap(target, 'an assignment the prover does not follow')
         return env
@@ -1324,7 +1330,7 @@ class Prover:
             self.inline_ok[g.name] = size is not None and size <= INLINE_MAX
         return self.inline_ok[g.name]
 
-    def inline(self, g, args, path, quiet):
+    def inline(self, g, args, path, quiet, needs):
         """Look into a small pure helper without loops: its result is the value its body computes
         (an if-then-else over its returns), not just "some value that satisfies its give".
         The helper's own claims are proved when the helper itself is proved; here they are dropped."""
@@ -1336,8 +1342,8 @@ class Prover:
             return hit[0]
         env = {pn: a for (pn, _), a in zip(g.params, args)}
         p = path
-        for nd in g.node.needs:                     # checked at run time on entry: holds inside
-            p = p.plus(self.cond(nd, env, p, quiet=True))
+        for condition in needs:
+            p = p.plus(condition)
         mark = (len(self.obs), len(self.loop_info), len(self.gaps))
         saved = (self.cur_fn, self.pure, self.force_quiet)
         self.inline_stack.append(g.name)
@@ -1397,7 +1403,7 @@ class Prover:
                         for j in range(n)]
                 return Sym('bool', 'Bool', z=z3.And(x.z >= n, *same))
             r = self.fresh('Bool', name)
-            self.facts.append(z3.Implies(r.z, pre.z <= x.z))
+            self.local_fact(path, z3.Implies(r.z, pre.z <= x.z))
             return r
         if name == 'abs' and ints and args:
             x = args[0].z
@@ -1435,7 +1441,7 @@ class Prover:
             return Sym('coll', 'Text', z=z3.IntVal(1), cont=Cont('lit', [args[0]], BYTE))
         if name == 'trim' and args and args[0].kind == 'coll':
             r = self.fresh('Text', 'trim')
-            self.facts.append(r.z <= args[0].z)
+            self.local_fact(path, r.z <= args[0].z)
             return r
         if name == 'split' and args:
             r = self.fresh(ty, 'split')
@@ -1447,10 +1453,10 @@ class Prover:
             return Sym('coll', ty, z=args[0].z)
         if name == 'find' and len(args) == 2 and all(a.kind == 'coll' for a in args):
             r = self.fresh(ty, 'find')
-            self.facts.append(z3.Implies(r.some, z3.And(r.val.z >= 0, r.val.z + args[1].z <= args[0].z)))
+            self.local_fact(path, z3.Implies(r.some, z3.And(r.val.z >= 0, r.val.z + args[1].z <= args[0].z)))
             t, pat = args
             if z3.is_int_value(pat.z) and pat.z.as_long() <= 8 and self.contents(t).size <= 20:    # it is there
-                self.facts.append(z3.Implies(r.some, z3.And(*[
+                self.local_fact(path, z3.Implies(r.some, z3.And(*[
                     self.read(t.cont, r.val.z + j).z == self.read(self.contents(pat), z3.IntVal(j)).z
                     for j in range(pat.z.as_long())])))
             return r
@@ -1466,22 +1472,31 @@ class Prover:
             quiet = quiet or self.force_quiet
             if not self.inline_stack:
                 self.calls.setdefault(self.fn, set()).add(name)
+            if name in self.expanding_needs:
+                self.gap(e, "recursive precondition")
+                return self.fresh(ty, name)
             cenv = {pn: a for (pn, _), a in zip(g.params, args)}
             here = path.here()
-            for nd in g.node.needs:
-                if not quiet and not self.in_contract:
-                    self.contract(nd, cenv, path)
-                c = self.cond(nd, cenv, path, quiet=True)
-                if not quiet:
-                    self.need_ob(path, c, 'need', e, f"`{name}`'s `need {nd.src}` at this call", nd)
-                    if self.in_contract:
-                        continue
-                    self.ordered.add(len(self.facts))
-                    self.facts.append(z3.Implies(here, c))   # past the call, the need held (checked at run time)
+            needs = []
+            self.expanding_needs.add(name)
+            try:
+                for nd in g.node.needs:
+                    if not quiet and not self.in_contract:
+                        self.contract(nd, cenv, path)
+                    c = self.cond(nd, cenv, path, quiet=True)
+                    needs.append(c)
+                    if not quiet:
+                        self.need_ob(path, c, 'need', e, f"`{name}`'s `need {nd.src}` at this call", nd)
+                        if self.in_contract:
+                            continue
+                        self.ordered.add(len(self.facts))
+                        self.facts.append(z3.Implies(here, c))   # past the call, the need held (checked at run time)
+            finally:
+                self.expanding_needs.remove(name)
             if g.ret == 'Void':
                 return Sym('opaque', 'Void')
             if self.inlinable(g):
-                v = self.inline(g, args, path, quiet)
+                v = self.inline(g, args, path, quiet, needs)
                 if v is not None:
                     return v
             r = self.fresh(g.ret, name + '()')

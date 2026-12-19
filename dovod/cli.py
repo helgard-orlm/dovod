@@ -759,7 +759,7 @@ USAGE = """dovod — a language where code carries its evidence
   dovod build FILE --target arduino [-o DIR] [--fqbn BOARD]
                                 write a sketch folder for a microcontroller board (see `dovod spec mcu`);
                                 with --fqbn also compile it with arduino-cli
-  dovod challenge FILE [FUNCTION] [--limit N] [--save DIR] [--json]
+  dovod challenge FILE [FUNCTION] [--total] [--limit N] [--save DIR] [--json]
                                 try boundary inputs, save failing cases for check --cases DIR
   dovod simulate FILE SCENARIO.json
                                 run main with virtual files and optional Dovod mocks
@@ -904,14 +904,17 @@ def confirm(res, path, p, obs):
             o.confirmed = msg if match else False
             if msg and not match:         # the run stops earlier: this input says nothing about the claim
                 o.other_trap, o.status = msg, 'open'
+        if any(o.other_trap for o in obs):
+            p.total = p.totals()         # regenerate reasons after a verdict changes
     finally:
         OVERRIDE.pop(pf, None)
 
 
 def show_total(res, path):
     p = res.proof
-    confirm(res, path, p, p.arith)
-    sure = {(o.node.line, o.node.col, o.fn, f"fails: {o.what}") for o in p.arith if o.confirmed}
+    claims = p.obs + p.arith
+    confirm(res, path, p, claims)
+    sure = {(o.node.line, o.node.col, o.fn, f"fails: {o.what}") for o in claims if o.confirmed}
     good = [fn for fn, w in p.total.items() if not w]
     print(f"TOTAL — for every input its `need` allows it returns, keeps its `give` and never traps ({len(good)}): "
           + (', '.join(good) or 'none'))

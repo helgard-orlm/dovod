@@ -416,6 +416,20 @@ def program(rnd, fns):
             g.fns.append((f, tys, ret))
             if len(g.fns) == fns:
                 break
+    # A nested operation is valid on one branch only. Its result must not
+    # constrain the other branch. Vary the slice and the failing operation.
+    end = rnd.randint(1, 6)
+    start = rnd.randint(0, end)
+    other = rnd.choice(['1 / (i + 1)', 'byte("x", i)', 'abs(i) / (i + 1)'])
+    src += f'''
+fn branch_cut(i: Int) -> Int
+  need i <= {end - start}
+  assume "fuzz"
+{{
+  if i >= 0 {{ return len(trim(slice(" abcde", {start}, i + {start}))) }}
+  return {other}
+}}
+'''
     return src + '\nfn main() uses io {\n  print("")\n}\n', path
 
 
@@ -448,6 +462,8 @@ def run(src, path, per_fn, rnd):
                 pools[i] = pl + ['"abab"', '"b"', '"xyz"']
         for j in range(per_fn):
             args = [x[0] if j == 0 else rnd.choice(x) for x in pools]
+            if j == 1 and len(f.params) == 1 and f.params[0][1] == INT:
+                args = ['-1']
             name = f"dvcase{len(trials)}"
             trials[name] = (f.name, f"{f.name}({', '.join(args)})")
     while True:

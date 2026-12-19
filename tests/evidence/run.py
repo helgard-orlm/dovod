@@ -27,6 +27,16 @@ def proof():
     if not importlib.util.find_spec('z3'):
         print('Z3 absent, skipping proof tests')
         return
+    review = HERE.parent / 'prove' / 'review.dv'
+    verdict = data('prove', review, '--total')
+    for kind in ('give', 'div'):
+        assert any(c['kind'] == kind and c['confirmed'] and 'i=-1' in c['input']
+                   for c in verdict['claims']), verdict
+    checked = data('challenge', review, '--total')
+    assert checked['total_functions'] == ['positive', 'use_it'], checked
+    assert checked['tested'] == checked['passed'] > 0 and checked['rejected'] > 0, checked
+    run('challenge', review, 'size', '--total', code=2)
+    assert 'size(-1)' in run('challenge', review, 'size', code=1)
     for name, kind in [('divide', 'div'), ('lazy', 'give')]:
         claims = data('prove', HERE / (name + '.dv'))['claims']
         bad = [x for x in claims if x['status'] == 'refuted']
@@ -67,7 +77,10 @@ def proof():
   return x
 }
 ''')
-    claims = data('prove', 'other.dv')['claims']
+    report = data('prove', 'other.dv', '--total')
+    claims = report['claims']
+    assert any(x['why'].startswith('open:') for x in report['total']['first']), report
+    assert 'fails:' not in run('prove', 'other.dv', '--total')
     assert any(c['kind'] == 'give' and not c['confirmed'] and c['other_trap'] for c in claims), claims
     (root / 'modules/own').mkdir(parents=True)
     put('modules/own/own.dv', '''module own

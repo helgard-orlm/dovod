@@ -225,6 +225,12 @@ if python3 -c 'import z3' 2>/dev/null; then  # proofs beyond examples (Z3 presen
   python3 tests/fuzz/fuzz_prove.py --seed 101 --files 1 | tail -n 3 | grep -q " 0 lie(s)" || { echo "FAIL: fuzz: the prover lied (tests/fuzz/fuzz_prove.py --seed 101 --files 1)"; fail=1; }
   python3 tests/fuzz/sabotage.py slice_shift --seed 31 --files 2 | grep -q "^LIE" || { echo "FAIL: fuzz: a broken prover went unnoticed"; fail=1; }
   DOVOD_PROOFS=0 bin/dovod check tests/prove/proofs.dv 2>&1 | grep -q "^proofs:" && { echo "FAIL: DOVOD_PROOFS=0"; fail=1; }
+  out=$(bin/dovod prove tests/prove/review.dv --total 2>&1) || { echo "FAIL: contracts in first or recursive function"; fail=1; }
+  bin/dovod check tests/prove/review.dv >/dev/null 2>&1 || { echo "FAIL: check of recursive precondition"; fail=1; }
+  python3 tests/fuzz/sabotage.py leaky_result --files 1 --fns 0 --trials 2 | grep -q '^LIE .*TOTAL branch_cut' || { echo "FAIL: escaped result bound went unnoticed"; fail=1; }
+  for reason in 'for size(i=-1)' 'for signed_size(i=-1)' 'not total: countdown'; do
+    echo "$out" | grep -Fq "$reason" || { echo "FAIL: missing $reason"; fail=1; }
+  done
 else
   echo "note: python3-z3 not installed — proofs not tested"
 fi

@@ -297,7 +297,7 @@ dovod build FILE --target wasm --export f,g [-o OUT.wasm]
                             (`dovod spec wasm` — the page side)
 dovod build FILE --target arduino [-o DIR] [--fqbn BOARD]
                             a sketch folder for a microcontroller board (module `mcu`: `dovod spec mcu`)
-dovod challenge FILE [FUNCTION] [--limit N] [--save DIR] [--json]
+dovod challenge FILE [FUNCTION] [--total] [--limit N] [--save DIR] [--json]
 dovod simulate FILE SCENARIO.json
 dovod trust FILE [--witness W.dv] [--strict] [--json]
                             the ledger: capabilities, per-function status, what is taken on faith
@@ -345,6 +345,11 @@ not semantic equivalence. An intentional `--drop` removes the entire definition.
 Use `--base SHA` when applying the reviewed edit.
 
 ### Search for failing inputs
+
+`dovod challenge FILE --total` selects functions marked `total` by the prover and runs the
+compiled code on boundary inputs. A trap on an allowed input contradicts the verdict.
+Passing samples cannot establish totality. JSON lists the selected trial functions under
+`total_functions`. Missing or disabled Z3, incomplete proofs and an empty selection exit with code 2.
 
 `challenge` calls pure functions defined in the program file. It tries small values, both Int
 limits, constants from each function and their neighbours, empty and repeated elements, and

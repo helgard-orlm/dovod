@@ -73,6 +73,7 @@ def main(argv):
     ap = argparse.ArgumentParser(prog='dovod challenge')
     ap.add_argument('file', type=Path)
     ap.add_argument('function', nargs='?')
+    ap.add_argument('--total', action='store_true', help='run boundary cases only for functions marked total')
     ap.add_argument('--limit', type=int, default=64)
     ap.add_argument('--json', action='store_true')
     ap.add_argument('--save', type=Path)
@@ -84,12 +85,22 @@ def main(argv):
     if not r.ok:
         cli.report(r, a.json)
         return 2
+    selected = None
+    if a.total:
+        cli.run_proofs(r, budget=cli.PROVE_BUDGET)
+        if r.proof is None:
+            ap.error('--total requires Z3 and enabled proofs (check DOVOD_PROOFS)')
+        if r.proof.partial or r.proof.rest_partial:
+            ap.error('proof search incomplete, cannot select all total functions')
+        selected = {name for name, why in r.proof.total.items() if not why}
     src = a.file.read_text(encoding='utf-8')
     lines = src.splitlines()
     trials, skipped = {}, []
     for f in r.ck.fns.values():
         n = f.node
         if n.file != path or f.uses or n.extern or f.name == 'main' or (a.function and f.name != a.function):
+            continue
+        if selected is not None and f.name not in selected:
             continue
         if n.module or len(trials) >= 1024:
             skipped.append(f.name)
@@ -114,6 +125,8 @@ def main(argv):
             if len(seen) == a.limit or len(trials) >= 1024:
                 break
     if not trials:
+        if a.total:
+            ap.error('no eligible function marked total for this selection')
         ap.error('no eligible pure function in this program')
     cli.OVERRIDE[path] = src + '\n' + '\n'.join(row[2] for row in trials.values())
     try:
@@ -160,9 +173,13 @@ def main(argv):
     tested = len(trials) - rejected - limited
     result = dict(tested=tested, passed=passed, rejected=rejected, limited=limited,
                   skipped=skipped, failures=list(failures.values()))
+    if a.total:
+        result['total_functions'] = sorted({fn for fn, _, _ in trials.values()})
     if a.json:
         print(json.dumps(result, ensure_ascii=False, indent=1))
     else:
+        if a.total:
+            print('checking total functions:', ', '.join(result['total_functions']))
         print(f'{tested} tested, {passed} passed, {rejected} outside need, {limited} over budget')
         if skipped:
             print('skipped:', ', '.join(skipped))

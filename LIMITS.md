@@ -45,6 +45,6 @@ removes no check. So a prover bug costs a false promise, not silent damage.
 - `tests/prove/*.dv`: functions with known outcomes, wrong ones included.
 - `tests/fuzz/fuzz_prove.py`: random programs; everything called proved or total is run on boundary inputs.
   A trap there is a lie. While 0.7 was written it found three mistakes in the new prover; all are fixed.
-- `tests/fuzz/sabotage.py`: breaks the prover in five known ways; the fuzzer has to notice each.
+- `tests/fuzz/sabotage.py`: breaks the prover in six known ways, including letting a result bound escape its branch. The fuzzer has to notice each.
 
 Fuzzing finds lies, it does not show there are none.

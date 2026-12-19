@@ -1,0 +1,31 @@
+// The first function's precondition calls a helper declared later.
+fn use_it(n: Int) -> Int
+  need positive(n)
+  ex use_it(1) == 1
+{ return n }
+fn positive(n: Int) -> Bool
+  ex positive(1) == true
+{ return n > 0 }
+
+// The trim length bound only holds on the branch that evaluates it.
+fn size(i: Int) -> Int
+  need i <= 3
+  ex size(2) == 2
+{
+  if i >= 0 { return len(trim(slice("abc", 0, i))) }
+  return 1 / (i + 1)
+}
+
+fn signed_size(i: Int) -> Int
+  need i <= 3
+  give out >= 0
+  ex signed_size(2) == 2
+{
+  if i >= 0 { return len(trim(slice("abc", 0, i))) }
+  return i
+}
+
+fn countdown(n: Int) -> Int
+  need n == 0 or countdown(n - 1) == 0
+  ex countdown(1) == 0
+{ return 0 }

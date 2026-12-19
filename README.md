@@ -146,6 +146,10 @@ not total: no_mid
 
 `no_mid` is the textbook `(lo + hi) / 2`: its contract is proved, and it still breaks on huge numbers.
 
+Run `dovod challenge tests/prove/total.dv --total` to cross-check the functions marked
+`total` against the compiled code. It tries boundary inputs and reports any unexpected trap.
+Use `--save DIR` to keep failing calls as tests. A successful search covers only the sampled inputs.
+
 The prover itself is tested by lying detectors: `tests/fuzz/fuzz_prove.py` writes random programs, takes
 everything the prover calls proved or total, and runs it on boundary inputs; `tests/fuzz/sabotage.py` breaks
 the prover on purpose to check that the fuzzer notices. What is trusted, and the known gaps: [LIMITS.md](LIMITS.md).
