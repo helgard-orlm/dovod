@@ -9,8 +9,12 @@ Examples check a function at a few points. This module tries to show, for EVERY 
 
 How (so the claims stay honest):
   * Int is a mathematical integer. That is exact for Dovod because Int overflow traps: a run that
-    gets past an operation computed exactly. Overflow itself is NOT proved absent (listed as outside).
-  * Text / List / Map are known only by their length; their contents are unknown values.
+    gets past an operation computed exactly. That an operation cannot overflow is a claim of its own
+    (kind `overflow`), counted apart: most code adds numbers nobody bounded.
+  * A Text / List is a length plus contents (class Cont): what was written, pushed, joined or sliced is
+    read back exactly; anything else is an unknown element. A Map is known only by its size.
+  * A check that passed is known afterwards: past `xs[i]`, i was in range; past `a + b`, the sum fits.
+  * `total` = nothing can trap and every loop ends, for every input the `need` allows (see totals()).
   * A loop forgets what it changes (`havoc`): inside and after it those variables can be anything of
     their type. A call is replaced by its contract: the callee's `need` must hold, its `give` is
     then known. Both are sound because Dovod checks `need`/`give` at run time anyway — when a call
@@ -31,15 +35,36 @@ except ImportError:          # the prover is optional
 
 I64 = 2 ** 63
 TIMEOUT_MS = 2000
+REST_BUDGET = 5.0        # seconds past the deadline for the claims that only `overflow` / `total` count
+QUICK_MS, FULL_MS = 100, 600     # per claim, in the two rounds of check_all
+INVARIANT_MS = 400       # per guessed loop invariant: there are dozens, and the true ones are easy
+CONT_MAX = 120           # parts of a Text/List remembered; past it the contents are forgotten
 
 
 class Sym:
     """A symbolic value. kind: int, bool, coll (Text/List/Map: length only), opt, rec, enum, opaque."""
-    __slots__ = ('kind', 'z', 'fields', 'tag', 'some', 'val', 'ty', 'variant')
+    __slots__ = ('kind', 'z', 'fields', 'tag', 'some', 'val', 'ty', 'variant', 'cont', 'payload', 'inp')
 
-    def __init__(self, kind, ty, z=None, fields=None, tag=None, some=None, val=None, variant=None):
+    def __init__(self, kind, ty, z=None, fields=None, tag=None, some=None, val=None, variant=None, cont=None,
+                 inp=False):
         self.kind, self.ty, self.z, self.fields, self.tag = kind, ty, z, fields, tag
-        self.some, self.val, self.variant = some, val, variant
+        self.some, self.val, self.variant, self.cont = some, val, variant, cont
+        self.payload, self.inp = None, inp
+
+
+class Cont:
+    """The contents of a Text or List, as the steps that made them; Prover.read answers "what is at j".
+      base  (name, elem, args)  unknown contents: element j is the unknown name(args…, j)
+      lit   [Sym]               a literal
+      store (cont, i, Sym)      the same with element i replaced (a push stores at the old length)
+      cat   (a, len a, b)       a + b
+      shift (cont, from)        a slice
+      ite   [(cond, cont)]      one of several, the last is the default
+    Only positions inside the length mean anything; what is read outside is an arbitrary value."""
+    __slots__ = ('op', 'a', 'size', 'memo', 'spare')
+
+    def __init__(self, op, *a, size=1):
+        self.op, self.a, self.size, self.memo, self.spare = op, a, size, {}, None
 
 
 class Ob:
@@ -50,6 +75,8 @@ class Ob:
         self.status, self.model, self.exact = None, None, False
         self.other_trap = self.clause = None
         self.trivial, self.args, self.confirmed = False, None, None
+        self.hidden = []
+        self.contract = False        # inside a `need` / `give`: counted only for `total`
 
     def to_dict(self):
         return {'fn': self.fn, 'kind': self.kind, 'line': self.node.line, 'col': self.node.col,
@@ -60,7 +87,12 @@ class Path:
     """Path condition + liveness for symbolic execution."""
 
     def __init__(self, conds, alive=True):
-        self.conds, self.alive = conds, alive
+        self.conds, self.alive, self._here = conds, alive, None
+
+    def here(self):
+        if self._here is None:
+            self._here = z3.And(*self.conds) if self.conds else z3.BoolVal(True)
+        return self._here
 
     def plus(self, c):
         return Path(self.conds + [c], self.alive)
@@ -82,6 +114,14 @@ class Prover:
         self.force_quiet = False     # a hypothetical evaluation: add no facts
         self.inline_ok = {}
         self.inline_memo = {}
+        self.passed = set()          # indexes of facts "this run-time check passed" (tried second)
+        self.ordered = set()         # indexes of facts that hold only once some earlier check has passed
+        self.hidden = []             # ranges of them that the part being evaluated must not lean on (see parts)
+        self.strong = set()          # those of them that are not about overflow (see solve)
+        self.in_contract = False
+        self.gaps = []               # (fn, node, why): a place that may trap and is not modelled
+        self.calls = {}              # fn -> user functions it calls
+        self.input_terms = []        # (z3 term, 'byte' | 'len') of the inputs: to find readable counterexamples
 
     # ---------- fresh values
     def fresh(self, ty, hint='u', inp=False):
@@ -102,7 +142,8 @@ class Prover:
             self.facts.append(z3.And(z >= 0, z < 2 ** 62))
             if inp:
                 self.inputs.add(n + '.len')
-            return Sym('coll', ty, z=z)
+                self.input_terms.append((z, 'len'))
+            return Sym('coll', ty, z=z, cont=self.base(ty, n + '.at', inp=inp))
         if isinstance(ty, tuple) and ty[0] == 'Opt':
             s = z3.Bool(n + '.some')
             if inp:
@@ -115,8 +156,144 @@ class Prover:
             self.facts.append(z3.And(t >= 0, t < len(self.ck.enums[ty])))
             if inp:
                 self.inputs.add(n + '.tag')
+            return Sym('enum', ty, tag=t, fields={}, inp=inp)
+        return Sym('opaque', ty)
+
+    # ---------- contents of Text / List
+    def base(self, ty, name, args=(), inp=False):
+        el = elem_type(ty)
+        return None if el is None else Cont('base', name, el, tuple(args), inp)
+
+    def leaf(self, ty, name, args, inp):
+        """The unknown value of type ty that depends on args (the positions it was read at)."""
+        def f(suffix, sort):
+            if inp:
+                self.inputs.add(name + suffix)
+            return z3.Function(name + suffix, *[z3.IntSort()] * len(args), sort)(*args)
+        if ty in ('Int', BYTE):
+            z = f('', z3.IntSort())
+            self.facts.append(z3.And(z >= 0, z <= 255) if ty == BYTE else z3.And(z >= -I64, z < I64))
+            if inp and ty == BYTE:
+                self.input_terms.append((z, 'byte'))
+            return Sym('int', 'Int', z=z)
+        if ty == 'Bool':
+            return Sym('bool', ty, z=f('', z3.BoolSort()))
+        if ty == 'Text' or (isinstance(ty, tuple) and ty[0] in ('List', 'Map')):
+            z = f('.len', z3.IntSort())
+            self.facts.append(z3.And(z >= 0, z < 2 ** 62))
+            if inp:
+                self.input_terms.append((z, 'len'))
+            return Sym('coll', ty, z=z, cont=self.base(ty, name + '.at', args, inp))
+        if isinstance(ty, tuple) and ty[0] == 'Opt':
+            return Sym('opt', ty, some=f('.some', z3.BoolSort()), val=self.leaf(ty[1], name + '.v', args, inp))
+        if isinstance(ty, str) and ty in self.ck.records:
+            return Sym('rec', ty, fields={g: self.leaf(t, name + '.' + g, args, inp) for g, t in self.ck.records[ty]})
+        if isinstance(ty, str) and ty in self.ck.enums:
+            t = f('.tag', z3.IntSort())
+            self.facts.append(z3.And(t >= 0, t < len(self.ck.enums[ty])))
             return Sym('enum', ty, tag=t, fields={})
         return Sym('opaque', ty)
+
+    def contents(self, s):
+        if s.cont is None:
+            s.cont = self.base(s.ty, f"c#{next(self.counter)}")
+        return s.cont
+
+    def coll(self, ty, z, cont):
+        """A Text / List of length z; contents made of too many parts are forgotten."""
+        if cont is not None and cont.size > CONT_MAX:
+            cont = None
+        return Sym('coll', ty, z=z, cont=cont)
+
+    def read(self, c, j):
+        """Element j of contents c."""
+        k = j.get_id()
+        hit = c.memo.get(k)
+        if hit is not None:
+            return hit[0]
+        op, a = c.op, c.a
+        if op == 'base':
+            r = self.leaf(a[1], a[0], a[2] + (j,), a[3])
+        elif op == 'lit':
+            items = a[0]
+            if z3.is_int_value(j) and 0 <= j.as_long() < len(items):
+                r = items[j.as_long()]
+            elif 0 < len(items) <= 32 and not z3.is_int_value(j):
+                r = self.join_vals([(j == i, x) for i, x in enumerate(items)])
+            else:
+                if c.spare is None:
+                    c.spare = Cont('base', f"c#{next(self.counter)}", a[1], (), False)
+                r = self.read(c.spare, j)
+        elif op == 'store':
+            same = z3.simplify(j == a[1])
+            if z3.is_true(same):
+                r = a[2]
+            elif z3.is_false(same):
+                r = self.read(a[0], j)
+            else:
+                r = self.join_vals([(same, a[2]), (z3.BoolVal(True), self.read(a[0], j))])
+        elif op == 'cat':
+            first = z3.simplify(j < a[1])
+            if z3.is_true(first):
+                r = self.read(a[0], j)
+            elif z3.is_false(first):
+                r = self.read(a[2], z3.simplify(j - a[1]))
+            else:
+                r = self.join_vals([(first, self.read(a[0], j)),
+                                    (z3.BoolVal(True), self.read(a[2], z3.simplify(j - a[1])))])
+        elif op == 'shift':
+            r = self.read(a[0], z3.simplify(j + a[1]))
+        else:
+            r = self.join_vals([(cd, self.read(x, j)) for cd, x in a[0]])
+        c.memo[k] = (r, j)            # j is kept alive: its id stays unique
+        return r
+
+    def same_contents(self, a, b):
+        """Equality of two Texts / Lists. Of two different values of one length, some position differs:
+        call it k. So "equal" is exactly "same length, and the same at k" — with k an unknown. The
+        first and the last position are named too, so that an equality that is KNOWN says something."""
+        ca, cb = self.contents(a), self.contents(b)
+        if ca is None or cb is None:
+            return z3.And(a.z == b.z, self.unknown_bool())
+        n = a.z if z3.is_int_value(a.z) else b.z
+        small = ca.size + cb.size <= 40
+        if z3.is_int_value(n) and n.as_long() <= 24 and small:
+            at = [z3.IntVal(i) for i in range(n.as_long())]
+            return z3.And(a.z == b.z, *[self.equal(self.read(ca, j), self.read(cb, j)) for j in at])
+        if ca is cb and not self.has_float(a.ty):
+            return a.z == b.z
+        if not small:
+            return z3.And(a.z == b.z, self.unknown_bool())
+        k = self.fresh('Int', 'differs').z
+        parts = [z3.Implies(z3.And(j >= 0, j < a.z), self.equal(self.read(ca, j), self.read(cb, j)))
+                 for j in (k, z3.IntVal(0), z3.simplify(a.z - 1))]
+        return z3.And(a.z == b.z, *parts)
+
+    def has_float(self, ty, seen=()):
+        """NaN != NaN: a value with a Float inside need not equal itself."""
+        if ty == 'Float':
+            return True
+        if isinstance(ty, tuple):
+            return any(self.has_float(x, seen) for x in ty[1:])
+        if ty in seen:
+            return False
+        if ty in self.ck.records:
+            return any(self.has_float(t, seen + (ty,)) for _, t in self.ck.records[ty])
+        if ty in self.ck.enums:
+            return any(self.has_float(t, seen + (ty,)) for _, fs in self.ck.enums[ty] for _, t in fs)
+        return False
+
+    def payload(self, v, vname, fname, fty):
+        """Field fname of enum value v, when v is the variant vname: the same unknown every time."""
+        if v.kind != 'enum':
+            return self.fresh(fty, fname)
+        if v.variant == vname and fname in v.fields:
+            return v.fields[fname]
+        if v.payload is None:
+            v.payload = {}
+        if (vname, fname) not in v.payload:
+            v.payload[vname, fname] = self.fresh(fty, fname, inp=v.inp)
+        return v.payload[vname, fname]
 
     def unknown_bool(self):
         return self.fresh('Bool', 'b').z
@@ -127,10 +304,57 @@ class Prover:
             return
         ob = Ob(self.fn, kind, node, what)
         ob.clause = clause
+        ob.contract = self.in_contract
+        ob.hidden = [r for r in self.hidden if r[0] < r[1]]
         ob.formula = (list(path.conds), goal, len(self.facts))   # only the facts known before it
         self.obs.append(ob)
 
-    def relevant(self, names, nfacts):
+    def check(self, path, goal, kind, node, what, quiet=False):
+        """A run-time check: claim that it passes, then know that it did (past it, it held)."""
+        if quiet or self.force_quiet or not path.alive:
+            return
+        self.need_ob(path, goal, kind, node, what)
+        if not self.in_contract:
+            if kind != 'overflow':
+                self.strong.add(len(self.facts))
+            self.know(path, goal)
+
+    def know(self, path, goal):
+        self.passed.add(len(self.facts))
+        self.ordered.add(len(self.facts))
+        self.facts.append(z3.Implies(path.here(), goal))
+
+    def fits(self, z, e, path, quiet):
+        """Int arithmetic: the result fits 64 bits, or the program traps here."""
+        if not (quiet or self.force_quiet):
+            goal = z3.And(z >= -I64, z < I64)
+            if not z3.is_true(z3.simplify(goal)):
+                self.check(path, goal, 'overflow', e, f"`{_src(e)}` fits in Int")
+        return Sym('int', 'Int', z=z)
+
+    def gap(self, node, why, quiet=False):
+        """This place may trap and the prover does not model it: the function is not `total`."""
+        self.gaps.append((self.fn, node, why))
+
+    def contract(self, e, env, path):
+        """A `need` / `give` runs too: what can trap inside it counts for `total` only."""
+        saved, self.in_contract = self.in_contract, True
+        try:
+            return self.cond(e, env, path)
+        finally:
+            self.in_contract = saved
+
+    def parts(self, es, env, path, quiet):
+        """The operands of one operation. Which of two pure operands runs first is not fixed (C), so a
+        check inside one of them may not lean on the checks of another."""
+        start, out = len(self.facts), []
+        for e in es:
+            self.hidden.append((start, len(self.facts)))
+            out.append(self.expr(e, env, path, quiet))
+            self.hidden.pop()
+        return out
+
+    def relevant(self, names, nfacts, passed=True, hidden=()):
         """The facts that share an unknown with the claim (transitively). Leaving the others out only
         drops assumptions, so it cannot make a false claim provable; and a fact with no unknowns at
         all (from a call that fails on constants) can never leak into an unrelated claim."""
@@ -143,7 +367,8 @@ class Prover:
         todo, seen, idx = list(names), set(names), set()
         while todo:
             for i in self.by_var.get(todo.pop(), ()):
-                if i < nfacts and i not in idx:
+                if i < nfacts and i not in idx and (passed or i not in self.passed) \
+                        and not (hidden and i in self.ordered and any(a <= i < b for a, b in hidden)):
                     idx.add(i)
                     for w in self.fact_vars[i]:
                         if w not in seen:
@@ -151,37 +376,80 @@ class Prover:
                             todo.append(w)
         return [self.facts[i] for i in sorted(idx)]
 
-    def solve(self, conds, goal, nfacts=None):
-        s = z3.Solver()
-        s.set('timeout', TIMEOUT_MS)
+    def solve(self, conds, goal, nfacts=None, full=False, ms=TIMEOUT_MS, hidden=()):
+        """full: also use "the checks before this one passed". If that is too much for the solver, try
+        without them; fewer assumptions can only fail to prove."""
         names = set()
         for c in list(conds) + [goal]:
             names |= _free_names(c)
-        s.add(*self.relevant(names, len(self.facts) if nfacts is None else nfacts))
-        s.add(*conds)
-        s.add(z3.Not(goal))
-        r = s.check()
-        if r == z3.unsat:
-            return 'proved', None, False
+        nf = len(self.facts) if nfacts is None else nfacts
+        exact = names <= self.inputs
+        known = None
+        for passed in ((True, False) if full else (False,)):
+            facts = self.relevant(names, nf, passed, hidden)
+            if known == len(facts):
+                break                                  # nothing new to try
+            known = len(facts)
+            s = z3.Solver()
+            s.set('timeout', ms)
+            s.add(*facts)
+            s.add(*conds)
+            s.add(z3.Not(goal))
+            r = s.check()
+            if r == z3.unsat:
+                return 'proved', None, False
+            if r == z3.sat:
+                break
         if r == z3.unknown:
             return 'open', None, False
         m = s.model()
-        exact = names <= self.inputs
+        if exact:                                      # a readable input, if there is one: short, printable
+            mine = [(x, k) for x, k in self.input_terms if _free_names(x) <= names]
+            s.add(*[z3.And(x >= 32, x <= 126) if k == 'byte' else x <= 40 for x, k in mine])
+            if mine and s.check() == z3.sat:
+                m = s.model()
+        if exact and full and self.undecided(m, names, nf):
+            exact = False
         return ('refuted' if exact else 'open'), m, exact
 
+    def undecided(self, m, names, nf):
+        """On this input some earlier check runs whose outcome the prover does not know (it depends on a
+        loop, parse_int…): the run may stop there, so this is not a counterexample yet."""
+        self.relevant(names, nf)
+        for i in self.strong:
+            if i < nf and not self.fact_vars[i] <= self.inputs:
+                here = self.facts[i].arg(0)
+                if _free_names(here) <= self.inputs and z3.is_true(m.eval(here, model_completion=True)):
+                    return True
+        return False
+
     def check_all(self, deadline=None):
-        for ob in self.obs:
-            if deadline is not None and time.time() > deadline:
-                ob.status = 'skipped'
-                self.partial = True
-                continue
-            ob.trivial = z3.is_true(z3.simplify(ob.formula[1]))
+        """Two rounds, so that a few hard claims cannot eat the time of many easy ones: a quick try at
+        each, then the full effort for what is left. Claims come before `overflow` and `total` extras."""
+        main = [o for o in self.obs if not (o.contract or o.kind == 'overflow')]
+        rest = [o for o in self.obs if o.contract or o.kind == 'overflow']
+        for ob in main + rest:
             conds, goal, nf = ob.formula
-            st, m, exact = self.solve(conds, goal, nf)
-            ob.status, ob.exact = st, exact
-            if st == 'refuted':
-                ob.model = self.describe(m, ob.fn)
-                ob.args = self.literals(m, ob.fn)
+            ob.trivial = z3.is_true(z3.simplify(goal))
+            late = deadline is not None and time.time() > deadline + REST_BUDGET
+            if ob.trivial or not late and self.solve(_plain(conds), goal, nf, ms=QUICK_MS, hidden=ob.hidden)[0] == 'proved':
+                ob.status = 'proved'
+        for obs, extra in ((main, 0), (rest, REST_BUDGET)):
+            for ob in obs:
+                if ob.status is not None:
+                    continue
+                if deadline is not None and time.time() > deadline + extra:
+                    ob.status = 'skipped'
+                    if obs is main:
+                        self.partial = True
+                    else:
+                        self.rest_partial = True
+                    continue
+                conds, goal, nf = ob.formula
+                ob.status, m, ob.exact = self.solve(conds, goal, nf, full=True, ms=FULL_MS, hidden=ob.hidden)
+                if ob.status == 'refuted':
+                    ob.args = self.literals(m, ob.fn)
+                    ob.model = self.describe(m, ob.fn)
 
     def describe(self, m, fn):
         """Show the counterexample in terms of the function's parameters."""
@@ -239,6 +507,8 @@ class Prover:
             return None
         if s.kind == 'int':
             v = m.eval(s.z, model_completion=True).as_long()
+            if not -I64 <= v < I64:
+                v = 0                  # an element no claim looks at: any value will do
             return '(-9223372036854775807 - 1)' if v == -I64 else str(v)
         if s.kind == 'bool':
             return 'true' if z3.is_true(m.eval(s.z, model_completion=True)) else 'false'
@@ -246,13 +516,19 @@ class Prover:
             n = m.eval(s.z, model_completion=True).as_long()
             if n > 4096:
                 return None
+            c = self.contents(s)
             if ty == 'Text':
-                return '"' + 'x' * n + '"'
+                bs = [m.eval(self.read(c, z3.IntVal(i)).z, model_completion=True).as_long() for i in range(min(n, 64))]
+                return '"' + ''.join(_char(b) for b in bs) + 'x' * (n - len(bs)) + '"'
             if isinstance(ty, tuple) and ty[0] == 'List':
-                if n == 0:
-                    return '[]'
-                d = self.default_lit(ty[1], depth + 1)
-                return None if d is None else '[' + ', '.join([d] * n) + ']'
+                out = []
+                for i in range(n):
+                    el = self.lit(m, self.read(c, z3.IntVal(i)), ty[1], depth + 1) if i < 64 else \
+                        self.default_lit(ty[1], depth + 1)
+                    if el is None:
+                        return None
+                    out.append(el)
+                return '[' + ', '.join(out) + ']'
             if isinstance(ty, tuple) and ty[0] == 'Map':
                 return '{}' if n == 0 else None
             return None
@@ -271,12 +547,15 @@ class Prover:
             return f"{ty}({', '.join(parts)})"
         if s.kind == 'enum' and s.tag is not None:
             idx = m.eval(s.tag, model_completion=True).as_long()
+            if not 0 <= idx < len(self.ck.enums[ty]):
+                idx = 0
             vname, fields = self.ck.enums[ty][idx]
             if not fields:
                 return vname
             parts = []
             for f, t in fields:
-                v = self.default_lit(t, depth + 1)
+                known = (s.payload or {}).get((vname, f))
+                v = self.default_lit(t, depth + 1) if known is None else self.lit(m, known, t, depth + 1)
                 if v is None:
                     return None
                 parts.append(f"{f}: {v}")
@@ -290,6 +569,9 @@ class Prover:
             v = m.eval(s.z, model_completion=True)
             return str(v).lower() if s.kind == 'bool' else str(v)
         if s.kind == 'coll':
+            v = self.lit(m, s, s.ty)
+            if v is not None and len(v) <= 60:
+                return v
             return f"<{'text' if s.ty == 'Text' else 'list'} of length {m.eval(s.z, model_completion=True)}>"
         if s.kind == 'opt':
             if z3.is_true(m.eval(s.some, model_completion=True)):
@@ -305,8 +587,8 @@ class Prover:
     # ---------- driver
     def run(self, only=None, budget=None):
         self.param_syms = {}
-        self.partial = False
-        deadline = time.time() + budget if budget else None
+        self.partial = self.rest_partial = False
+        deadline = self.deadline = time.time() + budget if budget else None
         for f in self.ck.fns.values():
             n = f.node
             if n.extern or (only is not None and f.name not in only):
@@ -323,23 +605,73 @@ class Prover:
                 syms.append((pn, s))
             self.param_syms[f.name] = syms
             path = Path([])
-            for e in n.needs:
-                c = self.cond(e, env, path, quiet=True)
-                path = path.plus(c)
             self.cur_fn = f
+            for e in n.needs:
+                self.contract(e, env, path)          # what can trap in the need itself: for `total`
+                mark = len(self.obs)                 # the need ran without trapping, or the body never starts
+                c = self.cond(e, env, path)
+                del self.obs[mark:]
+                path = path.plus(c)
             self.pure = not f.uses and f.name != 'main'
             self.empty_give_check(f, env, path)
+            self.calls.setdefault(f.name, set())
             self.block(n.body, env, path, loop=None)
         self.check_all(deadline)
         # one obligation per place (an assignment `xs[i].x = v` reads and writes the same place)
-        seen, uniq = set(), []
+        # and a `give` is run at every `return`: the worst verdict is the verdict of the place
+        seen, rank = {}, ('proved', 'skipped', 'open', 'refuted')
         for ob in self.obs:
-            k = (ob.fn, ob.kind, ob.node.line, ob.node.col, ob.what)
-            if k not in seen:
-                seen.add(k)
-                uniq.append(ob)
-        self.obs = uniq
+            k = (ob.fn, ob.kind, ob.node.line, ob.node.col, ob.what, ob.contract)
+            if k not in seen or rank.index(ob.status) > rank.index(seen[k].status):
+                seen[k] = ob
+        uniq = list(seen.values())
+        self.arith = [o for o in uniq if o.kind == 'overflow' and not o.contract]
+        self.inner = [o for o in uniq if o.contract]
+        self.obs = [o for o in uniq if o.kind != 'overflow' and not o.contract]
+        self.total = self.totals()
         return self.obs
+
+    def totals(self):
+        """Pure function -> what stops it from being `total` ([] = total): for every input its `need`
+        allows it returns, its `give` holds and nothing traps (short of memory or stack running out)."""
+        why = {}
+        for name in self.calls:
+            f = self.ck.fns[name]
+            if f.uses or name == 'main' or name not in self.param_syms:
+                continue
+            why[name] = []
+        for ob in self.obs + self.arith + self.inner:
+            if ob.fn in why and ob.status != 'proved':
+                word = {'refuted': 'fails', 'skipped': 'not tried'}.get(ob.status, 'open')
+                why[ob.fn].append((ob.node, f"{word}: {ob.what}" + (f" — for {ob.fn}({ob.model})" if ob.model else '')))
+        for fn, s, st in self.loop_info:
+            if fn in why and st != 'ends':
+                why[fn].append((s, 'this loop is not shown to end'))
+        seen = set()
+        for fn, node, w in self.gaps:
+            if fn in why and (fn, node.line, node.col, w) not in seen:
+                seen.add((fn, node.line, node.col, w))
+                why[fn].append((node, w))
+        for fn in why:                                 # recursion: no measure is looked for
+            todo, reach = list(self.calls[fn]), set()
+            while todo:
+                g = todo.pop()
+                if g not in reach:
+                    reach.add(g)
+                    todo += self.calls.get(g, ())
+            if fn in reach:
+                why[fn].append((self.ck.fns[fn].node, 'it calls itself: not shown to end'))
+        own = {fn: list(w) for fn, w in why.items()}
+        changed = True
+        while changed:                                 # a caller is total only if everything it calls is
+            changed = False
+            for fn in why:
+                for g in sorted(self.calls[fn]):
+                    if g != fn and (g not in own or why[g]) and not any(n is None and x == g for n, x in why[fn]):
+                        why[fn].append((None, g))
+                        changed = True
+        return {fn: [(n, x if n is not None else f"calls `{x}`, which is not total") for n, x in w]
+                for fn, w in why.items()}
 
     def empty_give_check(self, f, env, path):
         """A give that holds for ANY result of the right type says nothing about the body (Lean's
@@ -376,15 +708,16 @@ class Prover:
         if k == 'MethodStmt':
             c = s.call
             cur = self.expr(c.e, env, path)
-            for a in c.args:
-                self.expr(a, env, path)
+            vals = [self.expr(a, env, path) for a in c.args]
             if cur.kind != 'coll':
+                self.gap(c, f"`.{c.name}` on a value the prover does not follow")
                 return env, path
             if c.name == 'push':
-                nv = Sym('coll', cur.ty, z=cur.z + 1)
+                old = self.contents(cur)
+                nv = self.coll(cur.ty, cur.z + 1, old and Cont('store', old, cur.z, vals[0], size=old.size + 1))
             elif c.name == 'pop':
-                self.need_ob(path, cur.z > 0, 'pop', c, f"`{_src(c.e)}` is not empty here (`.pop()`)")
-                nv = Sym('coll', cur.ty, z=cur.z - 1)
+                self.check(path, cur.z > 0, 'pop', c, f"`{_src(c.e)}` is not empty here (`.pop()`)")
+                nv = self.coll(cur.ty, cur.z - 1, self.contents(cur))
             elif c.name == 'remove':
                 n = self.fresh(cur.ty, 'rm')
                 self.facts.append(z3.And(n.z <= cur.z, n.z >= cur.z - 1))
@@ -412,6 +745,8 @@ class Prover:
                 for g in f.node.gives:
                     e2 = dict(env)
                     e2['out'] = v
+                    if not self.in_contract:
+                        self.contract(g, e2, path)
                     goal = self.cond(g, e2, path, quiet=True)
                     self.need_ob(path, goal, 'give', s, f"`give {g.src}` on this `return`", g)
             return env, Path(path.conds, False)
@@ -446,14 +781,19 @@ class Prover:
             base = self.expr(target.e, env, path)
             i = self.expr(target.i, env, path)
             if base.kind == 'coll' and isinstance(base.ty, tuple) and base.ty[0] == 'List':
-                if i.kind == 'int':
-                    self.need_ob(path, z3.And(i.z >= 0, i.z < base.z), 'index', target,
-                                 f"`{_src(target)}`: the index is inside the list")
-                return self.assign(target.e, Sym('coll', base.ty, z=base.z), env, path)
+                if i.kind != 'int':
+                    self.gap(target, 'an index the prover does not follow')
+                    return self.assign(target.e, Sym('coll', base.ty, z=base.z), env, path)
+                self.check(path, z3.And(i.z >= 0, i.z < base.z), 'index', target,
+                           f"`{_src(target)}`: the index is inside the list")
+                old = self.contents(base)
+                return self.assign(target.e, self.coll(base.ty, base.z, old and Cont('store', old, i.z, v, size=old.size + 1)),
+                                   env, path)
             if base.kind == 'coll':           # a Map: set adds or replaces
                 n = self.fresh(base.ty, 'mset')
                 self.facts.append(z3.And(n.z >= base.z, n.z <= base.z + 1, n.z >= 1))
                 return self.assign(target.e, n, env, path)
+        self.gap(target, 'an assignment the prover does not follow')
         return env
 
     def merge(self, branches, env, path):
@@ -483,7 +823,20 @@ class Prover:
             z = vals[-1][1].z
             for c, v in reversed(vals[:-1]):
                 z = z3.If(c, v.z, z)
-            return Sym(k, first.ty, z=z)
+            if k != 'coll' or elem_type(first.ty) is None:
+                return Sym(k, first.ty, z=z)
+            cs = [(c, self.contents(v)) for c, v in vals]
+            one = all(x is cs[0][1] for _, x in cs)
+            return self.coll(first.ty, z, cs[0][1] if one else Cont('ite', cs, size=sum(x.size for _, x in cs)))
+        if k == 'enum' and all(v.kind == 'enum' for _, v in vals):
+            tag = vals[-1][1].tag
+            for c, v in reversed(vals[:-1]):
+                tag = z3.If(c, v.tag, tag)
+            out = Sym('enum', first.ty, tag=tag, fields={})
+            if first.variant and all(v.variant == first.variant for _, v in vals):
+                out.variant = first.variant
+                out.fields = {f: self.join_vals([(c, v.fields[f]) for c, v in vals]) for f in first.fields}
+            return out
         if k == 'opt' and all(v.kind == 'opt' for _, v in vals):
             s = vals[-1][1].some
             for c, v in reversed(vals[:-1]):
@@ -516,9 +869,8 @@ class Prover:
                 if pk == 'PVariant':
                     _, idx, fields = self.ck.variants[pat.name]
                     ft = dict(fields)
-                    known = v.fields if (v.kind == 'enum' and v.variant == pat.name) else {}
                     for b in pat.binds:
-                        e2[b] = known.get(b) or self.fresh(ft[b], b)
+                        e2[b] = self.payload(v, pat.name, b, ft[b])
             elif pk == 'PLit':
                 cs = [self.lit_eq(v, lit) for lit in pat.lits]
                 c = z3.Or(*cs) if len(cs) > 1 else cs[0]
@@ -537,10 +889,7 @@ class Prover:
         if lit.k == 'Bool' and v.kind == 'bool':
             return v.z == z3.BoolVal(lit.v)
         if lit.k == 'Str' and v.kind == 'coll':
-            n = len(lit.v.encode('utf-8'))
-            if n == 0:
-                return v.z == 0
-            return z3.And(v.z == n, self.unknown_bool())
+            return self.equal(v, self.text(lit.v))
         return self.unknown_bool()
 
     def loop(self, s, env, path):
@@ -549,18 +898,29 @@ class Prover:
         changed = set()
         _mutated(s.body, changed)
         changed = {n for n in changed if n in env}
-        cands = self.inv_candidates(s, env, changed)
-        a0 = b0 = None
-        if s.k == 'ForRange':
-            a0 = self.expr(s.a, env, path, quiet=True)
-            b0 = self.expr(s.b, env, path, quiet=True)
+        a0 = b0 = col = None
+        if s.k == 'ForRange':               # the bounds / the list are computed once, before the loop
+            a0, b0 = self.expr(s.a, env, path), self.expr(s.b, env, path)
+            count = s.name
+        elif s.k == 'ForIn':                # for x in xs: x is xs[j], and the hidden j counts 0..len(xs)
+            col = self.expr(s.e, env, path)
+            count = f"#{s.name}:{s.line}:{s.col}"
+            if col.kind == 'coll':
+                a0, b0 = Sym('int', 'Int', z=z3.IntVal(0)), Sym('int', 'Int', z=col.z)
+        if a0 is None or a0.kind != 'int' or b0.kind != 'int':
+            a0 = b0 = None
+            if s.k != 'While':
+                self.gap(s, 'a loop over a value the prover does not follow')
+        bounds = None if a0 is None else (count, a0, b0, col)
+        cands = self.inv_candidates(s, env, changed, bounds)
         entry = dict(env)
-        if a0 is not None and a0.kind == 'int':
-            entry[s.name] = a0          # at the first check of a `for i in a..b`, i is a
-        cands = [c for c in cands if self.holds(path, c[1](entry))]
-        for _ in range(8):
+        if bounds:
+            entry[count] = a0           # at the first check of a `for i in a..b`, i is a
+        cands = self.surviving(cands, [(entry, path)]) if path.alive else cands
+        late = self.deadline is not None and time.time() > self.deadline
+        for _ in range(0 if late else 8):       # out of time: no invariants, the rest stays sound
             mark = (len(self.obs), len(self.loop_info))
-            h, inner, info, ends = self.loop_pass(s, env, path, changed, cands)
+            h, inner, info, ends = self.loop_pass(s, env, path, changed, cands, bounds)
             del self.obs[mark[0]:]
             del self.loop_info[mark[1]:]
             keep = self.surviving(cands, ends)
@@ -569,7 +929,7 @@ class Prover:
             cands = keep
         else:
             cands = []
-        h, inner, info, ends = self.loop_pass(s, env, path, changed, cands)
+        h, inner, info, ends = self.loop_pass(s, env, path, changed, cands, bounds)
         if s.k == 'While' and self.pure:
             self.termination(s, h, inner, ends)
         # after the loop: new unknowns that satisfy the invariants (if no `break` jumped out mid-pass);
@@ -579,8 +939,8 @@ class Prover:
         for n in changed:
             out[n] = self.fresh(out[n].ty, n + '@after')
         at_end = dict(out)
-        if a0 is not None and a0.kind == 'int' and b0.kind == 'int':
-            at_end[s.name] = Sym('int', 'Int', z=z3.If(a0.z >= b0.z, a0.z, b0.z))   # i after the last pass
+        if bounds:
+            at_end[count] = Sym('int', 'Int', z=z3.If(a0.z >= b0.z, a0.z, b0.z))   # i after the last pass
         if not info['exits']:
             for _, f in cands:
                 c = f(at_end)
@@ -589,7 +949,7 @@ class Prover:
             if s.k == 'While':
                 after = after.plus(z3.Not(self.cond(s.cond, out, after, quiet=True)))
         else:
-            post = [c for c in cands if all(self.holds(p, c[1](e)) for e, p in info['exits'] if p.alive)]
+            post = self.surviving(cands, [(e, p) for e, p in info['exits'] if p.alive])
             for _, f in post:
                 c = f(out)
                 if c is not None:
@@ -603,49 +963,78 @@ class Prover:
             if not alive:
                 break
             goals = [(c, c[1](e)) for c in alive]
+            conds = _plain(p.conds)
             names = set()
-            for x in list(p.conds) + [g for _, g in goals if g is not None]:
+            for x in conds + [g for _, g in goals if g is not None]:
                 names |= _free_names(x)
             s = z3.Solver()
-            s.set('timeout', TIMEOUT_MS)
-            s.add(*self.relevant(names, len(self.facts)))
-            s.add(*p.conds)
+            s.set('timeout', INVARIANT_MS)
+            s.add(*self.relevant(names, len(self.facts), passed=False))
+            s.add(*conds)
+            left = [(c, g) for c, g in goals if g is not None]
             nxt = []
-            for c, g in goals:
-                if g is None:
-                    continue
+            while left:                    # all at once; a model shows which of them fail
                 s.push()
-                s.add(z3.Not(g))
-                if s.check() == z3.unsat:
-                    nxt.append(c)
+                s.add(z3.Not(z3.And(*[g for _, g in left])))
+                r = s.check()
+                if r == z3.unsat:
+                    s.pop()
+                    nxt = left
+                    break
+                m = s.model() if r == z3.sat else None
                 s.pop()
-            alive = nxt
+                ok = [x for x in left if not z3.is_false(m.eval(x[1], model_completion=True))] if m is not None else left
+                if len(ok) == len(left):   # no help from a model: one by one, not for long
+                    s.set('timeout', 100)
+                    stop = time.time() + 1
+                    for x in left:
+                        if self.nearby(conds, x[1]):
+                            nxt.append(x)
+                            continue
+                        if time.time() > stop:
+                            continue
+                        s.push()
+                        s.add(z3.Not(x[1]))
+                        if s.check() == z3.unsat:
+                            nxt.append(x)
+                        s.pop()
+                    break
+                left = ok
+            kept = [c for c, _ in nxt]
+            joined = _plain(p.conds, joins=True)
+            if len(joined) > len(conds):       # branches met: what they did to the lengths may settle the rest
+                kept += [c for c, g in goals if g is not None and c not in kept and self.nearby(joined, _blur(g))]
+            alive = [c for c in alive if c in kept]
         return alive
 
-    def holds(self, path, c):
-        if c is None or not path.alive:
-            return path.alive is False
-        return self.solve(path.conds, c)[0] == 'proved'
+    def nearby(self, conds, goal):
+        """Does the goal follow from the conditions that share an unknown with it, and nothing else? Cheap, and
+        a hard condition elsewhere (`i * i`) cannot get in the way. Fewer assumptions never prove too much."""
+        names = _free_names(goal)
+        s = z3.Solver()
+        s.set('timeout', 50)
+        s.add(*[c for c in conds if _free_names(c) & names])
+        s.add(z3.Not(goal))
+        return s.check() == z3.unsat
 
-    def loop_pass(self, s, env, path, changed, cands):
+    def loop_pass(self, s, env, path, changed, cands, bounds):
         h = dict(env)
         for n in changed:
             h[n] = self.fresh(h[n].ty, n + '@loop')
         inner = path
         info = {'exits': [], 'conts': []}
-        if s.k == 'ForRange':            # the counter first: invariants may speak about it
-            a = self.expr(s.a, env, path)
-            b = self.expr(s.b, env, path)
+        if bounds:                       # the counter first: invariants may speak about it
+            count, a, b, col = bounds
             i = self.fresh('Int', s.name + '@i')
-            h[s.name] = i
-            if a.kind == 'int' and b.kind == 'int':
-                inner = inner.plus(z3.And(i.z >= a.z, i.z < b.z))
+            h[count] = i
+            inner = inner.plus(z3.And(i.z >= a.z, i.z < b.z))
+            if col is not None:
+                c = self.contents(col)
+                h[s.name] = self.read(c, i.z) if c is not None else self.fresh(s.elem, s.name + '@x')
+        elif s.k == 'ForRange':
+            h[s.name] = self.fresh('Int', s.name + '@i')
         elif s.k == 'ForIn':
-            col = self.expr(s.e, env, path)
-            et = s.e.ty[1] if isinstance(s.e.ty, tuple) else 'Int'
-            h[s.name] = self.fresh(et, s.name + '@x')
-            if col.kind == 'coll':
-                inner = inner.plus(col.z > 0)
+            h[s.name] = self.fresh(s.elem, s.name + '@x')
         for _, f in cands:
             c = f(h)
             if c is not None:
@@ -655,12 +1044,12 @@ class Prover:
         end_env, end_path = self.block(s.body, dict(h), inner, info)
         ends = [(end_env, end_path)] + [x for x in info['conts']]
         ends = [(e, p) for e, p in ends if p.alive]
-        if s.k == 'ForRange':          # the next check of the loop sees i + 1
-            nxt = Sym('int', 'Int', z=h[s.name].z + 1)
-            ends = [(dict(e, **{s.name: nxt}), p) for e, p in ends]
+        if bounds:                     # the next check of the loop sees i + 1
+            nxt = Sym('int', 'Int', z=h[count].z + 1)
+            ends = [({**e, count: nxt}, p) for e, p in ends]
         return h, inner, info, ends
 
-    def inv_candidates(self, s, env, changed):
+    def inv_candidates(self, s, env, changed, bounds):
         """Simple shapes of loop invariants over the variables the loop changes."""
         out = []
         ints = sorted(n for n in changed if env[n].kind in ('int', 'coll'))
@@ -689,14 +1078,13 @@ class Prover:
                 a0, b0 = env[a].z, env[b].z
                 mk(f"{a}, {b} step together", lambda st, va=va, vb=vb, a0=a0, b0=b0: va(st) - a0 == vb(st) - b0)
         # a `for i in a..b` loop: what changes by one per pass (`out.push(x)` -> len(out) - len0 == i - a)
-        if s.k == 'ForRange':
-            av = self.expr(s.a, env, Path([]), quiet=True)
-            if av.kind == 'int':
-                for n in ints:
-                    v0, v = env[n].z, val(n)
-                    mk(f"{n} steps with {s.name}", lambda st, v=v, v0=v0, a=av.z: v(st) - v0 == st[s.name].z - a)
-                    mk(f"{n} grows at most with {s.name}", lambda st, v=v, v0=v0, a=av.z: v(st) - v0 <= st[s.name].z - a)
-                    mk(f"{n} grows at least with {s.name}", lambda st, v=v, v0=v0, a=av.z: v(st) - v0 >= st[s.name].z - a)
+        if bounds:
+            count, av, _, _ = bounds
+            for n in ints:
+                v0, v = env[n].z, val(n)
+                mk(f"{n} steps with {s.name}", lambda st, v=v, v0=v0, a=av.z: v(st) - v0 == st[count].z - a)
+                mk(f"{n} grows at most with {s.name}", lambda st, v=v, v0=v0, a=av.z: v(st) - v0 <= st[count].z - a)
+                mk(f"{n} grows at least with {s.name}", lambda st, v=v, v0=v0, a=av.z: v(st) - v0 >= st[count].z - a)
         # bounds from the loop condition, weakened to hold at the last check too (`i < n` -> `i <= n`)
         if s.k == 'While':
             for c in _conjuncts(s.cond):
@@ -708,7 +1096,7 @@ class Prover:
                             return None
                         return {'<': l.z <= r.z, '<=': l.z <= r.z + 1, '>': l.z >= r.z, '>=': l.z + 1 >= r.z}[c.op]
                     mk(f"bound {_src(c)}", weak)
-        return out[:80]
+        return out[:90]
 
     def termination(self, s, h, inner, ends):
         """Guess a measure from the condition (`a < b` → b - a, `x > 0` → x, `len(xs) > 0` → len…) and
@@ -770,8 +1158,10 @@ class Prover:
             return Sym('int', 'Int', z=z3.IntVal(e.v))
         if k == 'Bool':
             return Sym('bool', 'Bool', z=z3.BoolVal(e.v))
+        if k == 'Float':
+            return Sym('opaque', 'Float')
         if k == 'Str':
-            return Sym('coll', 'Text', z=z3.IntVal(len(e.v.encode('utf-8'))))
+            return self.text(e.v)
         if k == 'Name':
             if e.name in env:
                 return env[e.name]
@@ -781,7 +1171,7 @@ class Prover:
             if c is not None and c.ty == 'Bool':
                 return Sym('bool', 'Bool', z=z3.BoolVal(c.value))
             if c is not None and c.ty == 'Text':
-                return Sym('coll', 'Text', z=z3.IntVal(len(c.value.encode('utf-8'))))
+                return self.text(c.value)
             return self.fresh(ty, e.name)
         if k == 'NoneLit':
             inner = ty[1] if isinstance(ty, tuple) else 'Int'
@@ -789,14 +1179,10 @@ class Prover:
         if k == 'Some':
             return Sym('opt', ty, some=z3.BoolVal(True), val=self.expr(e.e, env, path, quiet))
         if k == 'ListLit':
-            for it in e.items:
-                self.expr(it, env, path, quiet)
-            return Sym('coll', ty, z=z3.IntVal(len(e.items)))
+            items = self.parts(e.items, env, path, quiet)
+            return self.coll(ty, z3.IntVal(len(items)), Cont('lit', items, elem_type(ty)))
         if k == 'MapLit':
-            keys = []
-            for ke, ve in e.entries:
-                keys.append(self.expr(ke, env, path, quiet))
-                self.expr(ve, env, path, quiet)
+            keys = self.parts([x for kv in e.entries for x in kv], env, path, quiet)[::2]
             # A repeated key replaces its value. Count distinct symbolic Int keys
             # for small literals, bound the rest without assuming distinctness.
             literals = {(k.k, k.v) for k, _ in e.entries if k.k in ('Int', 'Str')}
@@ -815,7 +1201,7 @@ class Prover:
             if e.op == 'not':
                 return Sym('bool', 'Bool', z=z3.Not(v.z)) if v.kind == 'bool' else self.fresh('Bool', 'not')
             if v.kind == 'int':
-                return Sym('int', 'Int', z=-v.z)
+                return self.fits(-v.z, e, path, quiet)
             return self.fresh(ty, 'neg')
         if k == 'Bin':
             return self.binop(e, env, path, quiet)
@@ -825,14 +1211,18 @@ class Prover:
                 return b.fields[e.name]
             return self.fresh(ty, 'field')
         if k == 'Index':
-            b = self.expr(e.e, env, path, quiet)
-            i = self.expr(e.i, env, path, quiet)
-            if b.kind == 'coll' and isinstance(b.ty, tuple) and b.ty[0] == 'List' and i.kind == 'int' and not quiet:
-                self.need_ob(path, z3.And(i.z >= 0, i.z < b.z), 'index', e,
-                             f"`{_src(e)}`: the index is inside the list")
+            b, i = self.parts([e.e, e.i], env, path, quiet)
+            if b.kind == 'coll' and isinstance(b.ty, tuple) and b.ty[0] == 'List' and i.kind == 'int':
+                self.check(path, z3.And(i.z >= 0, i.z < b.z), 'index', e,
+                           f"`{_src(e)}`: the index is inside the list", quiet)
+                c = self.contents(b)
+                if c is not None:
+                    return self.read(c, i.z)
+            else:
+                self.gap(e, f"`{_src(e)}`: a missing Map key traps, and Map keys are not followed (`get(m, k)` does not trap)")
             return self.fresh(ty, 'elem')
         if k == 'Ctor':
-            vals = {fn: self.expr(fe, env, path, quiet) for fn, fe in e.fields}
+            vals = dict(zip([fn for fn, _ in e.fields], self.parts([fe for _, fe in e.fields], env, path, quiet)))
             if ty in self.ck.records:
                 return Sym('rec', ty, fields=vals)
             if e.name in self.ck.variants:
@@ -840,8 +1230,8 @@ class Prover:
                 return Sym('enum', ty, tag=z3.IntVal(idx), fields=vals, variant=e.name)
             return self.fresh(ty, 'ctor')
         if k == 'With':
-            b = self.expr(e.e, env, path, quiet)
-            vals = {fn: self.expr(fe, env, path, quiet) for fn, fe in e.fields}
+            b, *vs = self.parts([e.e] + [fe for _, fe in e.fields], env, path, quiet)
+            vals = dict(zip([fn for fn, _ in e.fields], vs))
             if b.kind == 'rec':
                 nf = dict(b.fields)
                 nf.update(vals)
@@ -849,7 +1239,13 @@ class Prover:
             return self.fresh(ty, 'with')
         if k == 'Call':
             return self.call(e, env, path, quiet)
+        self.gap(e, 'an expression the prover does not follow')
         return self.fresh(ty, 'x')
+
+    def text(self, v):
+        bs = v.encode('utf-8')
+        items = [Sym('int', 'Int', z=z3.IntVal(b)) for b in bs[:4096]]
+        return Sym('coll', 'Text', z=z3.IntVal(len(bs)), cont=Cont('lit', items, BYTE) if len(bs) <= 4096 else None)
 
     def binop(self, e, env, path, quiet):
         op = e.op
@@ -860,8 +1256,7 @@ class Prover:
             b = self.expr(e.r, env, path.plus(ac if op == 'and' else z3.Not(ac)), quiet)
             bc = b.z if b.kind == 'bool' else self.unknown_bool()
             return Sym('bool', 'Bool', z=z3.And(ac, bc) if op == 'and' else z3.Or(ac, bc))
-        a = self.expr(e.l, env, path, quiet)
-        b = self.expr(e.r, env, path, quiet)
+        a, b = self.parts([e.l, e.r], env, path, quiet)
         if op in ('==', '!='):
             eq = self.equal(a, b)
             return Sym('bool', 'Bool', z=eq if op == '==' else z3.Not(eq))
@@ -872,19 +1267,25 @@ class Prover:
             return self.fresh('Bool', 'cmp')
         if a.kind == 'int' and b.kind == 'int':
             if op == '+':
-                return Sym('int', 'Int', z=a.z + b.z)
+                return self.fits(a.z + b.z, e, path, quiet)
             if op == '-':
-                return Sym('int', 'Int', z=a.z - b.z)
+                return self.fits(a.z - b.z, e, path, quiet)
             if op == '*':
-                return Sym('int', 'Int', z=a.z * b.z)
+                return self.fits(a.z * b.z, e, path, quiet)
             if op in ('/', '%'):
-                if not quiet:
-                    self.need_ob(path, b.z != 0, 'div', e, f"`{_src(e)}`: the divisor is not zero")
-                return Sym('int', 'Int', z=_tdiv(a.z, b.z) if op == '/' else _tmod(a.z, b.z))
+                self.check(path, b.z != 0, 'div', e, f"`{_src(e)}`: the divisor is not zero", quiet)
+                if op == '%':
+                    return Sym('int', 'Int', z=_tmod(a.z, b.z))
+                if not (quiet or (z3.is_int_value(b.z) and b.z.as_long() != -1)):     # only MIN / -1 does not fit
+                    self.check(path, z3.Not(z3.And(a.z == -I64, b.z == -1)), 'overflow', e, f"`{_src(e)}` fits in Int")
+                return Sym('int', 'Int', z=_tdiv(a.z, b.z))
         if op == '+' and a.kind == 'coll' and b.kind == 'coll':
-            return Sym('coll', ty, z=a.z + b.z)
-        if op in ('/', '%') and not quiet and e.r.ty == 'Float':
-            pass                                  # Float division by zero also traps; Floats are not modelled
+            ca, cb = self.contents(a), self.contents(b)
+            if ca is None or cb is None:
+                return Sym('coll', ty, z=a.z + b.z)
+            return self.coll(ty, a.z + b.z, Cont('cat', ca, a.z, cb, size=ca.size + cb.size))
+        if op in ('/', '%') and not (e.r.k == 'Float' and e.r.v != 0):      # Floats are not modelled
+            self.gap(e, f"`{_src(e)}`: a Float division by zero traps, and Floats are not followed")
         return self.fresh(ty, 'op')
 
     def equal(self, a, b):
@@ -892,7 +1293,7 @@ class Prover:
             return self.unknown_bool()
         if a.kind in ('int', 'bool'):
             return a.z == b.z
-        if a is b:
+        if a is b and not self.has_float(a.ty):
             return z3.BoolVal(True)
         if a.kind == 'coll':
             # equal values have equal lengths; `t == ""` / `xs == []` is exactly "length 0"
@@ -900,7 +1301,7 @@ class Prover:
                 return a.z == 0
             if z3.is_int_value(a.z) and a.z.as_long() == 0:
                 return b.z == 0
-            return z3.And(a.z == b.z, self.unknown_bool())
+            return self.same_contents(a, b)
         if a.kind == 'opt':
             inner = self.equal(a.val, b.val)
             return z3.And(a.some == b.some, z3.Implies(a.some, inner))
@@ -937,7 +1338,7 @@ class Prover:
         p = path
         for nd in g.node.needs:                     # checked at run time on entry: holds inside
             p = p.plus(self.cond(nd, env, p, quiet=True))
-        mark = (len(self.obs), len(self.loop_info))
+        mark = (len(self.obs), len(self.loop_info), len(self.gaps))
         saved = (self.cur_fn, self.pure, self.force_quiet)
         self.inline_stack.append(g.name)
         self.collect.append([])
@@ -950,9 +1351,13 @@ class Prover:
             self.cur_fn, self.pure, self.force_quiet = saved
             del self.obs[mark[0]:]
             del self.loop_info[mark[1]:]
+            del self.gaps[mark[2]:]
         if not rets:
             return None
         base = len(path.conds)
+        if not (quiet or self.force_quiet):
+            self.strong.add(len(self.facts))
+            self.know(path, z3.Or(*[z3.And(*c[base:]) if len(c) > base else z3.BoolVal(True) for c, _ in rets]))
         vals = [(z3.And(*c[base:]) if len(c) > base else z3.BoolVal(True), v) for c, v in rets]
         out = self.join_vals(vals)
         self.inline_memo[key] = (out, args)       # args kept alive: their ids stay unique
@@ -969,36 +1374,65 @@ class Prover:
                 return o.val
             fallback = self.expr(e.args[1], env, path.plus(z3.Not(o.some)), quiet)
             return self.join_vals([(o.some, o.val), (z3.BoolVal(True), fallback)])
-        args = [self.expr(a, env, path, quiet) for a in e.args]
+        args = self.parts(e.args, env, path, quiet)
         ints = all(a.kind == 'int' for a in args)
         if name == 'len' and args and args[0].kind == 'coll':
             return Sym('int', 'Int', z=args[0].z)
+        if name in ('split', 'replace') and not (e.args[1].k == 'Str' and e.args[1].v):
+            z = args[1].z if args[1].kind == 'coll' else None
+            if z is None:
+                self.gap(e, f"`{name}` traps on an empty pattern")
+            else:
+                saved, self.in_contract = self.in_contract, True      # counted for `total` only
+                self.check(path, z > 0, 'pattern', e, f"`{_src(e)}`: the pattern is not empty", quiet)
+                self.in_contract = saved
+        if name == 'trunc':
+            self.gap(e, f"`{_src(e)}`: trunc of a huge Float traps, and Floats are not followed")
+        if name in ('starts_with', 'ends_with') and all(a.kind == 'coll' for a in args):
+            x, pre = args
+            if z3.is_int_value(pre.z) and pre.z.as_long() <= 24 and self.contents(x).size <= 20:
+                n = pre.z.as_long()
+                at = z3.IntVal(0) if name == "starts_with" else x.z - n
+                same = [self.equal(self.read(x.cont, z3.simplify(at + j)), self.read(self.contents(pre), z3.IntVal(j)))
+                        for j in range(n)]
+                return Sym('bool', 'Bool', z=z3.And(x.z >= n, *same))
+            r = self.fresh('Bool', name)
+            self.facts.append(z3.Implies(r.z, pre.z <= x.z))
+            return r
         if name == 'abs' and ints and args:
             x = args[0].z
+            if not quiet:
+                self.check(path, x != -I64, 'overflow', e, f"`{_src(e)}` fits in Int")
             return Sym('int', 'Int', z=z3.If(x >= 0, x, -x))
         if name in ('min', 'max') and ints and len(args) == 2:
             x, y = args[0].z, args[1].z
             return Sym('int', 'Int', z=z3.If(x <= y, x, y) if name == 'min' else z3.If(x >= y, x, y))
         if name == 'byte' and len(args) == 2:
             t, i = args
-            if t.kind == 'coll' and i.kind == 'int' and not quiet:
-                self.need_ob(path, z3.And(i.z >= 0, i.z < t.z), 'index', e, f"`{_src(e)}`: the position is inside the text")
+            if t.kind == 'coll' and i.kind == 'int':
+                self.check(path, z3.And(i.z >= 0, i.z < t.z), 'index', e,
+                           f"`{_src(e)}`: the position is inside the text", quiet)
+                return self.read(self.contents(t), i.z)
+            self.gap(e, 'a position the prover does not follow')
             r = self.fresh('Int', 'byte')
             self.facts.append(z3.And(r.z >= 0, r.z <= 255))
             return r
         if name == 'slice' and len(args) == 3:
             t, i, j = args
             if t.kind == 'coll' and i.kind == 'int' and j.kind == 'int':
-                if not quiet:
-                    self.need_ob(path, z3.And(i.z >= 0, i.z <= j.z, j.z <= t.z), 'slice', e,
-                                 f"`{_src(e)}`: 0 <= from <= to <= length")
-                return Sym('coll', ty, z=j.z - i.z)
+                self.check(path, z3.And(i.z >= 0, i.z <= j.z, j.z <= t.z), 'slice', e,
+                           f"`{_src(e)}`: 0 <= from <= to <= length", quiet)
+                c = self.contents(t)
+                return self.coll(ty, j.z - i.z, c and Cont('shift', c, i.z, size=c.size + 1))
+            self.gap(e, 'a slice the prover does not follow')
             return self.fresh(ty, 'slice')
         if name == 'from_byte' and args:
-            if args[0].kind == 'int' and not quiet:
-                self.need_ob(path, z3.And(args[0].z >= 0, args[0].z <= 255), 'byte', e,
-                             f"`{_src(e)}`: the value is in 0..255")
-            return Sym('coll', 'Text', z=z3.IntVal(1))
+            if args[0].kind != 'int':
+                self.gap(e, 'a value the prover does not follow')
+                return Sym('coll', 'Text', z=z3.IntVal(1))
+            self.check(path, z3.And(args[0].z >= 0, args[0].z <= 255), 'byte', e,
+                       f"`{_src(e)}`: the value is in 0..255", quiet)
+            return Sym('coll', 'Text', z=z3.IntVal(1), cont=Cont('lit', [args[0]], BYTE))
         if name == 'trim' and args and args[0].kind == 'coll':
             r = self.fresh('Text', 'trim')
             self.facts.append(r.z <= args[0].z)
@@ -1014,6 +1448,11 @@ class Prover:
         if name == 'find' and len(args) == 2 and all(a.kind == 'coll' for a in args):
             r = self.fresh(ty, 'find')
             self.facts.append(z3.Implies(r.some, z3.And(r.val.z >= 0, r.val.z + args[1].z <= args[0].z)))
+            t, pat = args
+            if z3.is_int_value(pat.z) and pat.z.as_long() <= 8 and self.contents(t).size <= 20:    # it is there
+                self.facts.append(z3.Implies(r.some, z3.And(*[
+                    self.read(t.cont, r.val.z + j).z == self.read(self.contents(pat), z3.IntVal(j)).z
+                    for j in range(pat.z.as_long())])))
             return r
         if name == 'show':
             r = self.fresh('Text', 'show')
@@ -1025,12 +1464,19 @@ class Prover:
         if g is not None and not getattr(e, 'builtin', False):
             # a user function: its `need` must hold here; then its `give` is known about the result
             quiet = quiet or self.force_quiet
+            if not self.inline_stack:
+                self.calls.setdefault(self.fn, set()).add(name)
             cenv = {pn: a for (pn, _), a in zip(g.params, args)}
-            here = z3.And(*path.conds) if path.conds else z3.BoolVal(True)
+            here = path.here()
             for nd in g.node.needs:
+                if not quiet and not self.in_contract:
+                    self.contract(nd, cenv, path)
                 c = self.cond(nd, cenv, path, quiet=True)
                 if not quiet:
                     self.need_ob(path, c, 'need', e, f"`{name}`'s `need {nd.src}` at this call", nd)
+                    if self.in_contract:
+                        continue
+                    self.ordered.add(len(self.facts))
                     self.facts.append(z3.Implies(here, c))   # past the call, the need held (checked at run time)
             if g.ret == 'Void':
                 return Sym('opaque', 'Void')
@@ -1049,6 +1495,23 @@ class Prover:
 
 
 # ---------- helpers
+BYTE = '#byte'          # the element type of a Text
+
+
+def elem_type(ty):
+    if ty == 'Text':
+        return BYTE
+    return ty[1] if isinstance(ty, tuple) and ty[0] == 'List' else None
+
+
+def _char(b):
+    """A byte of a counterexample inside a Dovod text literal (a byte no claim looks at may be anything)."""
+    if b > 126:
+        return 'x'
+    c = chr(b)
+    return '\\' + c if c in '"\\' else c if b >= 32 else f"\\x{b:02X}"
+
+
 INLINE_MAX = 40     # statements: a helper this small, with no loop, is looked into instead of being a black box
 
 
@@ -1074,10 +1537,15 @@ def _loop_free(stmts):
 def _tdiv(a, b):
     """Truncating division (C), from Z3's Euclidean one."""
     q = a / b
+    if z3.is_int_value(b) and b.as_long() > 0:
+        return z3.If(z3.And(a < 0, a % b != 0), q + 1, q)
     return z3.If(z3.And(a < 0, a % b != 0), z3.If(b > 0, q + 1, q - 1), q)
 
 
 def _tmod(a, b):
+    if z3.is_int_value(b) and b.as_long() != 0:       # no product of unknowns: far easier for the solver
+        n = z3.IntVal(abs(b.as_long()))
+        return z3.If(z3.And(a < 0, a % n != 0), a % n - n, a % n)
     return a - b * _tdiv(a, b)
 
 
@@ -1109,6 +1577,8 @@ def _free_names(e):
             stack.extend(todo)
             continue
         acc = frozenset()
+        if x.num_args() and x.decl().kind() == z3.Z3_OP_UNINTERPRETED:      # an element of unknown contents
+            acc = frozenset([x.decl().name()])
         for k in kids:
             acc = acc | _FV[k.get_id()]
         _FV[xi] = acc
@@ -1116,8 +1586,47 @@ def _free_names(e):
     return _FV[i]
 
 
-def _free_consts(e):
-    return list(_free_names(e))
+_AT = {}           # id -> (term, answer); the term is kept, so its id is never given to another one
+
+
+def _reads(e):
+    """Does the term look at an element of unknown contents?"""
+    r = _AT.get(e.get_id())
+    if r is None:
+        r = _AT[e.get_id()] = (e, any('.at' in n for n in _free_names(e)))
+    return r[1]
+
+
+def _blur(c):
+    """The same condition with every element read replaced by an unknown of its own."""
+    found, todo, seen = [], [c], set()
+    while todo:
+        x = todo.pop()
+        if x.get_id() in seen or not _reads(x):
+            continue
+        seen.add(x.get_id())
+        if z3.is_app(x) and x.decl().kind() == z3.Z3_OP_UNINTERPRETED:
+            found.append((x, z3.Const(f"read#{x.get_id()}", x.sort())))
+        else:
+            todo += x.children()
+    return z3.substitute(c, *found) if found else c
+
+
+def _plain(conds, joins=False):
+    """For a guess about lengths and counters: leave out what is known about the CONTENTS of Texts and
+    Lists (an element read). Fewer assumptions: fewer guesses proved, same soundness.
+    joins: where branches meet (`or`), forget only the reads and keep what each branch did to the lengths.
+    The goal must then go through _blur too: shown for any value of a read, it holds for the real one."""
+    out, todo = [], list(conds)[::-1]
+    while todo:
+        c = todo.pop()
+        if not _reads(c):
+            out.append(c)
+        elif z3.is_and(c):
+            todo += c.children()[::-1]
+        elif joins and z3.is_or(c):
+            out.append(_blur(c))
+    return out
 
 
 def _mutated(stmts, acc):

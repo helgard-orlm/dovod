@@ -1,0 +1,133 @@
+// What `dovod prove --total` must say. Each function has a known outcome: the name starts with
+// `yes_` = total (never traps, always ends, for every input its `need` allows), `no_` = not.
+
+// the classic: lo + hi does not fit for huge numbers, though both claims of `give` are proved
+fn no_mid(lo: Int, hi: Int) -> Int
+  need 0 <= lo and lo <= hi
+  give out >= lo and out <= hi
+  ex no_mid(2, 8) == 5
+{
+  return (lo + hi) / 2
+}
+
+fn yes_mid(lo: Int, hi: Int) -> Int
+  need 0 <= lo and lo <= hi
+  give out >= lo and out <= hi
+  ex yes_mid(2, 8) == 5
+{
+  return lo + (hi - lo) / 2
+}
+
+// contents: what was written is read back
+fn yes_push(xs: List[Int], v: Int) -> List[Int]
+  give out[len(out) - 1] == v
+  give len(xs) == 0 or out[0] == xs[0]
+  give out == xs + [v]
+  ex yes_push([1, 2], 9) == [1, 2, 9]
+{
+  var r = xs
+  r.push(v)
+  return r
+}
+
+fn yes_put(xs: List[Int], i: Int, v: Int) -> List[Int]
+  need i >= 0 and i < len(xs)
+  give out[i] == v and len(out) == len(xs)
+  ex yes_put([1, 2], 1, 9) == [1, 9]
+{
+  var r = xs
+  r[i] = v
+  return r
+}
+
+fn yes_tag(name: Text) -> Text
+  give starts_with(out, "id:")
+  give slice(out, 3, len(out)) == name
+  ex yes_tag("a") == "id:a"
+{
+  return "id:" + name
+}
+
+fn yes_count(xs: List[Int], v: Int) -> Int
+  give out >= 0 and out <= len(xs)
+  ex yes_count([1, 2, 1], 1) == 2
+{
+  var n = 0
+  for x in xs {
+    if x == v {
+      n = n + 1
+    }
+  }
+  return n
+}
+
+// false about contents: a counterexample, confirmed by running it
+fn no_first(xs: List[Int], v: Int) -> List[Int]
+  give out[0] == v
+  ex no_first([], 9) == [9]
+{
+  var r = xs
+  r.push(v)
+  return r
+}
+
+// the second `return` breaks what the first one keeps: the `give` itself traps on an empty list
+fn no_give(xs: List[Int]) -> Int
+  give out == 0 or xs[0] == out
+  ex no_give([5]) == 5
+{
+  if len(xs) > 0 {
+    return xs[0]
+  }
+  return 1
+}
+
+// two operands of one operation: neither may lean on the other's check
+fn no_pair(xs: List[Int]) -> Int
+  ex no_pair([1, 2]) == 2
+{
+  return max(xs[1], xs[0])
+}
+
+// NaN is not equal to itself
+fn no_same(x: Float) -> Float
+  give out == x
+  ex near(no_same(1.0), 1.0, 0.1)
+{
+  return x
+}
+
+fn no_key(m: Map[Text, Int]) -> Int
+  ex no_key({"a": 1}) == 1
+{
+  return m["a"]
+}
+
+fn no_recursion(n: Int) -> Int
+  need n >= 0
+  give out == 0
+  ex no_recursion(2) == 0
+{
+  if n == 0 {
+    return 0
+  }
+  return no_recursion(n - 1)
+}
+
+fn no_caller(a: Int) -> Int
+  ex no_caller(1) == 1
+{
+  return no_mid(0, max(a, 0)) + max(a, 0) % 2
+}
+
+// the `need` itself traps on an empty list
+fn no_need(xs: List[Int]) -> Int
+  need xs[0] > 0
+  ex no_need([4]) == 4
+{
+  return xs[0]
+}
+
+fn main() uses io {
+  print(show(yes_mid(1, 3)))
+}

@@ -40,7 +40,7 @@ An AI writes code faster than anyone can check it. So the language makes checkin
 | reads code in fragments                         | no globals, no references, no hidden effects: a signature tells all       |
 | makes small slips (wrong name, missed case)     | no shadowing, no unused names, exhaustive `match`, no implicit conversion |
 | hands code to a human who will not read it      | `dovod trust` prints what the program can touch and what is taken on faith|
-| has never seen this language                    | one way to do each thing; the whole spec is one 9 KB file                 |
+| has never seen this language                    | one way to do each thing; the whole spec is one file                      |
 
 Every diagnostic has a `file:line:col`, a stable code and usually a concrete `fix:`; `--json` gives the same to a machine.
 
@@ -122,15 +122,33 @@ tests/prove/proofs.dv:30:3: COUNTER give: `give out >= lo and out <= hi` on this
     confirmed — running it traps: give failed: out >= lo and out <= hi — result of bad_clamp (at proofs.dv:23)
 ...
 tests/prove/proofs.dv:113:3: LOOP in `steps`: not shown to end — no measure from the condition shrinks on every pass
-11 of 17 claims hold for every input; 6 have a counterexample (6 confirmed by running), 0 are open.
+14 of 22 claims hold for every input; 7 have a counterexample (7 confirmed by running), 1 are open.
 ```
 
 `bad_clamp` passes both of its examples; the prover found the input they miss. On the code in this
-repository and the dvig game engine written in Dovod, it shows 149 of 386 non-trivial claims (39%) for
-every input; all 21 counterexamples it found trapped when run, none was a false alarm. Most counterexamples are not bugs in a program but a missing `need` — a function that relies
-on its caller and does not say so. What a proof does **not** cover: Int overflow, Float, Map keys, what a
-Text or List contains (only lengths are known), and whether the contract says what you meant (a proof is
+repository and the dvig game engine written in Dovod, it shows 491 of 732 non-trivial claims (67%) for
+every input; all 23 counterexamples it found trapped when run, none was a false alarm. Most counterexamples are not bugs in a program but a missing `need` — a function that relies
+on its caller and does not say so. What a proof does **not** cover: Float, Map keys, what a loop did to the
+contents of a Text or List (only its length), and whether the contract says what you meant (a proof is
 as strong as the `give` it proves). Run-time checks stay on.
+
+### Total: functions that cannot fail
+
+Int overflow is counted apart, and a pure function is marked `total` when nothing in it can trap and every
+loop ends, for every input its `need` allows. `dovod prove FILE --total` says what stops the others:
+
+```
+$ dovod prove tests/prove/total.dv --total
+TOTAL — for every input its `need` allows it returns, keeps its `give` and never traps (5): yes_mid, yes_push, yes_put, yes_tag, yes_count
+not total: no_mid
+    tests/prove/total.dv:10:14: fails: `lo + hi` fits in Int — for no_mid(lo=1, hi=9223372036854775807) (confirmed by running)
+```
+
+`no_mid` is the textbook `(lo + hi) / 2`: its contract is proved, and it still breaks on huge numbers.
+
+The prover itself is tested by lying detectors: `tests/fuzz/fuzz_prove.py` writes random programs, takes
+everything the prover calls proved or total, and runs it on boundary inputs; `tests/fuzz/sabotage.py` breaks
+the prover on purpose to check that the fuzzer notices. What is trusted, and the known gaps: [LIMITS.md](LIMITS.md).
 
 ## Exam: a model that has never seen Dovod
 
@@ -202,7 +220,8 @@ The core stays one page; everything task-specific is a module (`dovod modules` l
 
 ## Status
 
-Version 0.6, an experiment. 0.6: proofs beyond examples (`dovod prove`, a `proof` column in `trust`, a line in `check`;
+Version 0.7, an experiment. 0.7: Int overflow as a claim, contents of Text and List in proofs, `total` functions,
+a fuzzer for the prover. 0.6: proofs beyond examples (`dovod prove`, a `proof` column in `trust`, a line in `check`;
 optional, needs Z3), and a hole `?name` names the contract the value must keep. 0.5: `dovod check` reports syntax errors all at once (every lexical slip, the first error of each top-level item, up to 10) instead of stopping at the first, and names a character literal with several characters inside (`'\\\\'`) as such — both from an exam where a model spent one round of checking per repeated `;`. 0.4 added `Map[K, V]`, `sort`, several variants in one `match` arm, and diagnostics that recognise habits from other languages (`all(x for ...)`, `+=`, `xs[-1]`, `a if c else b`, `.split()`, `None`…) and say what Dovod writes instead — they came from watching other models write Dovod. Not in it yet: generics for user functions, closures, namespaces, hand-written proofs. Related work that shares ideas: Vera (contracts + Z3 for LLM-written code), Hylo (mutable value semantics), Koka (effect types).
 
 Implementation: `dovod/syntax.py` (lexer, parser) → `dovod/check.py` (types, effects, evidence rules) → `dovod/cgen.py` (C backend with ownership) → `cc`. ~2,600 lines.

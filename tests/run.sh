@@ -216,6 +216,14 @@ if python3 -c 'import z3' 2>/dev/null; then  # proofs beyond examples (Z3 presen
   echo "$out" | grep -q "^14 of 22 claims hold" || { echo "FAIL: prove: totals changed ($(echo "$out" | grep 'claims hold'))"; fail=1; }
   bin/dovod check tests/prove/proofs.dv 2>&1 | grep -q "^proofs: 14 of 22 claims" || { echo "FAIL: check: proof line"; fail=1; }
   bin/dovod trust tests/prove/proofs.dv | grep -qE "^  find_sorted +self-checked .* 5/5 " || { echo "FAIL: trust: proof column"; fail=1; }
+  out=$(bin/dovod prove tests/prove/total.dv --total 2>&1)      # every name says its outcome: yes_… / no_…
+  echo "$out" | grep -q "^TOTAL .*(5): yes_mid, yes_push, yes_put, yes_tag, yes_count$" || { echo "FAIL: total: the list of total functions"; fail=1; }
+  [ "$(echo "$out" | grep -c "^not total: no_")" = 9 ] || { echo "FAIL: total: nine functions are not total"; fail=1; }
+  echo "$out" | grep -q "lo + hi. fits in Int — for no_mid(.*(confirmed by running)" || { echo "FAIL: total: overflow counterexample"; fail=1; }
+  bin/dovod prove tests/prove/total.dv | grep -A1 "give out\[0\] == v" | grep -q "confirmed — running it traps" || { echo "FAIL: prove: contents counterexample"; fail=1; }
+  bin/dovod trust tests/prove/total.dv | grep -qE "^  yes_put +.* total" || { echo "FAIL: trust: total note"; fail=1; }
+  python3 tests/fuzz/fuzz_prove.py --seed 101 --files 1 | tail -n 3 | grep -q " 0 lie(s)" || { echo "FAIL: fuzz: the prover lied (tests/fuzz/fuzz_prove.py --seed 101 --files 1)"; fail=1; }
+  python3 tests/fuzz/sabotage.py slice_shift --seed 31 --files 2 | grep -q "^LIE" || { echo "FAIL: fuzz: a broken prover went unnoticed"; fail=1; }
   DOVOD_PROOFS=0 bin/dovod check tests/prove/proofs.dv 2>&1 | grep -q "^proofs:" && { echo "FAIL: DOVOD_PROOFS=0"; fail=1; }
 else
   echo "note: python3-z3 not installed — proofs not tested"

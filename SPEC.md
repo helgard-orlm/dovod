@@ -1,4 +1,4 @@
-# Dovod 0.6 — the whole language
+# Dovod 0.7 — the whole language
 
 Dovod ("довод": an argument, a piece of evidence) is a small compiled language designed for AI
 agents to write and for humans to trust. This file is the complete specification; read it once and
@@ -13,7 +13,7 @@ you can write Dovod. Files end in `.dv`. The compiler emits C and builds a nativ
 | reads code in fragments                         | no globals, no references, no hidden effects: a signature tells all       |
 | makes small slips (wrong name, missed case)     | no shadowing, no unused names, exhaustive `match`, no implicit conversion |
 | writes examples that look at too little         | `dovod weak` lists every small change to the code that no example notices |
-| checks a few inputs and misses the rest         | the compiler tries to prove each contract and "cannot trap" for every input; a counterexample is run to confirm it |
+| checks a few inputs and misses the rest         | the compiler tries to prove each contract and "cannot trap" for every input; a counterexample is run to confirm it; `total` marks functions that cannot fail at all |
 | hands code to a human who will not read it      | `dovod trust` prints what the program can touch and what is taken on faith|
 | has never seen this language                    | one way to do each thing; the spec is this file                           |
 
@@ -148,10 +148,21 @@ helper (with its examples) when a `need` has to say "only these variants". Each 
 prover could not tell). Counterexamples are mostly a missing `need`: say which inputs a function accepts.
 `W-GIVE-FAILS` — the body can break its own `give`; `W-EMPTY-GIVE` — a `give` that holds whatever the body
 returns (`give out == true or out == false`) says nothing. `trust` shows `proved/claims` per function.
-**What a proof means, plainly:** whenever the function returns, the claim is true. It does not cover Int
-overflow (a proved function can still trap on huge numbers), Float, Map keys (`m[k]`), what a Text or List
-*contains* (only lengths are known), or whether the contract says what you meant — a proof is exactly as
+The contents of a Text or List are followed through literals, `push`, `pop`, `xs[i] = v`, `+`, `slice` and
+`byte`, so `give out[i] == v` or `give starts_with(out, "id:")` is proved or refuted; a loop keeps only
+what it did to the length. A check that passed is known afterwards.
+**What a proof means, plainly:** whenever the function returns, the claim is true. It does not cover
+Float, Map keys (`m[k]`), or whether the contract says what you meant — a proof is exactly as
 strong as the `give` it proves. Run-time checks stay on. `DOVOD_PROOFS=0` skips the proofs in `check`.
+
+**Total.** Int overflow is a claim of its own, counted apart (`7 of 12 Int operations cannot overflow`): a
+function whose `give` is proved can still trap on huge numbers. A pure function is marked `total` in
+`trust` when NOTHING can trap — overflow, indexes, division, its own `need`/`give` expressions, every
+function it calls — and every loop ends, for every input its `need` allows (memory and stack aside).
+`dovod prove FILE --total` says for each other function what is missing, with an input when there is one.
+Usual fixes: bound the inputs (`need n <= 1000000`), write `lo + (hi - lo) / 2` for `(lo + hi) / 2`, use
+`get(m, k)` for `m[k]`. Float division, `trunc`, `m[k]` and recursion are never total. Not every function
+has to be: aim for it where a trap would hurt. Where all this can be wrong: `LIMITS.md` in the repository.
 
 Effects: `io` (console) · `fs_read` · `fs_write` · `env` (arguments) · `clock` · `rand`, plus the
 effects of the modules a program `use`s. There is no other way to reach the outside world, so the
@@ -291,8 +302,9 @@ dovod simulate FILE SCENARIO.json
 dovod trust FILE [--witness W.dv] [--strict] [--json]
                             the ledger: capabilities, per-function status, what is taken on faith
 dovod weak FILE             every small change to the code that no example notices (see Strength)
-dovod prove FILE [--open] [--json]
-                            claims shown for every input; counterexamples, each run to confirm it (see Proofs)
+dovod prove FILE [--open] [--total] [--json]
+                            claims shown for every input; counterexamples, each run to confirm it (see Proofs);
+                            --total: which functions can never trap, and what stops the others
 dovod card FILE             interface only: signatures, contracts, two examples each — hand this to
                             another agent instead of the source
 dovod context FILE NAME [--callers] [--budget TOKENS]
@@ -382,7 +394,7 @@ network. Simulation is a testing tool for trusted project code. It does not sand
 | `f"n = {n}"`, `str(n)`             | `"n = " + show(n)`                                                     |
 | `sorted(xs)`, `dict`, `set`        | `sort(xs)`, `Map[K, V]`, `Map[K, Bool]`                                |
 
-## Not in 0.6 (deliberately small)
+## Not in 0.7 (deliberately small)
 
 (`with` became a keyword in 0.2.) Generics for user functions, closures, namespaces, a formatter, hand-written
 proofs (the prover's are automatic and stop at what it can show). Network, processes, files beyond read/write, Unicode text, JSON and dates are modules

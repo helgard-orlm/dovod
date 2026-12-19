@@ -455,6 +455,9 @@ def report(res, as_json, quiet_ok=False):
         pl = proof_line(res)
         if pl:
             print(pl)
+        tl = total_line(res)
+        if tl:
+            print(tl)
 
 
 def manifest(ck):
@@ -528,6 +531,8 @@ def cmd_trust(res, path, witness=None):
         exs = f"{f['passed']}/{f['examples']}" if st not in ('shell', 'assumed') or f['examples'] else '-'
         bl = f"{f['hit']}/{f['blocks']}" if f['blocks'] else '-'
         notes = []
+        if f.get('total'):
+            notes.append("total")
         if f['assume']:
             notes.append(f"ASSUMED: \"{f['assume']}\"")
         if st == 'shell':
@@ -571,8 +576,11 @@ def cmd_trust(res, path, witness=None):
     if res.proof is not None:
         print("  proof        = claims shown to hold for EVERY input (each `give`, each callee's `need`, no index/slice/")
         print("                 division trap) out of all such claims; `dovod prove FILE` lists the rest. A proof covers")
-        print("                 only what the contract states, and not Int overflow.")
-        print("                 " + (proof_line(res) or ''))
+        print("                 only what the contract states.")
+        print("  total        = for every input its `need` allows the function returns and keeps its `give`: no trap of")
+        print("                 any kind (Int overflow included) and no endless loop. Short of memory or stack running out.")
+        for line in (proof_line(res), total_line(res)):
+            print("                 " + (line or ''))
     else:
         print("  proof        = - : the Z3 solver is not installed (`sudo apt install python3-z3`), no proofs were tried.")
     print("  summary: " + ', '.join(f"{v} {k}" for k, v in cnt.items())
@@ -759,7 +767,7 @@ USAGE = """dovod — a language where code carries its evidence
                                 ledger: what the program can do, what is checked, what is assumed;
                                 W.dv = examples by another author (`use`s FILE)
   dovod weak  FILE              places where the code could change and no example would notice
-  dovod prove FILE [--open] [--json]
+  dovod prove FILE [--open] [--total] [--json]
                                 claims shown for EVERY input (give, need at calls, no index/division trap,
                                 loops end), counterexamples run to confirm them; needs the Z3 solver
   dovod card  FILE              interface only (signatures, contracts, examples) for another agent
@@ -778,19 +786,20 @@ USAGE = """dovod — a language where code carries its evidence
 
 
 PROOF_BUDGET = 15.0     # seconds for the solver per check; past it the rest is "not tried"
+PROVE_BUDGET = 60.0     # the same for `dovod prove`, where the proofs are what was asked for
 KIND_WORD = {'give': 'give', 'need': 'need at a call', 'index': 'index in range', 'slice': 'slice in range',
              'byte': 'from_byte in 0..255', 'div': 'divisor not zero', 'pop': 'pop on a non-empty list',
-             'trap': 'trap unreachable'}
+             'trap': 'trap unreachable', 'overflow': 'no Int overflow', 'pattern': 'pattern not empty'}
 
 
-def run_proofs(res, only=None):
+def run_proofs(res, only=None, budget=None):
     """Proofs beyond examples (dovod/prove.py). Needs Z3; without it res.proof stays None.
     only = a set of function names to prove (default: every function of the program itself)."""
     res.proof = None
     if provemod.z3 is None or res.ck is None or not res.ok or os.environ.get('DOVOD_PROOFS') == '0':
         return
     own = {f['name'] for f in res.fns if not f['module'] and (only is None or f['name'] in only)}
-    p = provemod.prove(res.ck, only=own, budget=PROOF_BUDGET)
+    p = provemod.prove(res.ck, only=own, budget=budget or PROOF_BUDGET)
     res.proof = p
     by = {f['name']: f for f in res.fns}
     for o in p.obs:
@@ -798,6 +807,8 @@ def run_proofs(res, only=None):
         by[o.fn]['proof'] = d
         d['claims'] += 1
         d['proved' if o.status == 'proved' else 'counter' if o.status == 'refuted' else 'open'] += 1
+    for fn, why in p.total.items():
+        by[fn]['total'] = not why
     for fn, s, st in p.loop_info:
         if st != 'ends':
             by[fn].setdefault('loops_open', []).append(s.line)
@@ -830,19 +841,33 @@ def proof_line(res):
     return txt + (" — `dovod prove` lists them" if len(real) > pr or loops.count('ends') < len(loops) else '')
 
 
+def total_line(res):
+    """Beyond the claims: Int operations that cannot overflow, and functions that cannot fail at all."""
+    p = res.proof
+    if p is None or not p.total:
+        return None
+    ar = [o for o in p.arith if not o.trivial]
+    txt = f"total: {sum(not w for w in p.total.values())} of {len(p.total)} pure functions can never trap and always end"
+    if ar:
+        txt += f"; {sum(o.status == 'proved' for o in ar)} of {len(ar)} Int operations cannot overflow"
+    if p.rest_partial:
+        txt += " (time limit hit: not all were tried)"
+    return txt + (" — `dovod prove --total` says what stops the rest" if any(p.total.values()) else '')
+
+
 class ProofProbe(set):
     locations = True
 
 
-def confirm(res, path, p):
+def confirm(res, path, p, obs):
     """Run each counterexample that can be written as literals: only the matching trap confirms it."""
-    obs = [o for o in p.obs if o.status == 'refuted' and o.args is not None
+    obs = [o for o in obs if o.status == 'refuted' and o.args is not None
            and not res.ck.fns[o.fn].uses and o.fn != 'main']
     if not obs:
         return
-    tmp = tempfile.mkdtemp(prefix='dovod_probe_')
+    # never written: it lives in OVERRIDE, beside the program, so that its own ./modules are found
+    pf = os.path.join(os.path.realpath(os.path.dirname(os.path.abspath(path))), '.dovod_probe.dv')
     try:
-        pf = os.path.join(tmp, 'probe.dv')
         src = [f'use "{os.path.abspath(path)}"', '']
         names = {}
         for i, o in enumerate(obs):
@@ -852,7 +877,7 @@ def confirm(res, path, p):
             name = f"dvprobe{i}"
             names[name] = o
             src += [f"fn {name}() -> Bool", f"  ex {name}() == true", "{", body, "  return true", "}", ""]
-        open(pf, 'w', encoding='utf-8').write('\n'.join(src))
+        OVERRIDE[pf] = '\n'.join(src)
         r = analyse(pf, probe=ProofProbe(names))
         if r.ck is None or any(d.code not in ('E-EXAMPLE', 'E-VACUOUS') for d in r.diags):
             return                      # the probe did not build: leave them unconfirmed
@@ -874,23 +899,50 @@ def confirm(res, path, p):
                 match = msg.endswith(f"(at {site})")
                 if o.kind == 'div':
                     match = match and msg.startswith("division by zero")
+                if o.kind == 'overflow':
+                    match = match and msg.startswith("integer overflow")
             o.confirmed = msg if match else False
-            if msg and not match:
-                o.other_trap = msg
+            if msg and not match:         # the run stops earlier: this input says nothing about the claim
+                o.other_trap, o.status = msg, 'open'
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        OVERRIDE.pop(pf, None)
 
 
-def cmd_prove(res, path, show_open=False, as_json=False):
+def show_total(res, path):
+    p = res.proof
+    confirm(res, path, p, p.arith)
+    sure = {(o.node.line, o.node.col, o.fn, f"fails: {o.what}") for o in p.arith if o.confirmed}
+    good = [fn for fn, w in p.total.items() if not w]
+    print(f"TOTAL — for every input its `need` allows it returns, keeps its `give` and never traps ({len(good)}): "
+          + (', '.join(good) or 'none'))
+    for fn, why in p.total.items():
+        if not why:
+            continue
+        print(f"not total: {fn}")
+        for node, w in sorted(why, key=lambda x: (x[0] is None, x[0].line if x[0] else 0, x[0].col if x[0] else 0)):
+            at = f"{os.path.relpath(node.file)}:{node.line}:{node.col}: " if node is not None else ''
+            print(f"    {at}{w}" + (" (confirmed by running)" if node is not None and (node.line, node.col, fn, w.split(' — for ')[0]) in sure else ''))
+    print(total_line(res) or "total: no pure functions here")
+    print("`fails` = here is an input: rule it out with a `need` or handle it. `open` = the prover could not tell: a\n"
+          "`need` that bounds the inputs (`need n <= 1000000`) often settles it. Memory or stack running out is not covered.")
+
+
+def cmd_prove(res, path, show_open=False, as_json=False, total=False):
     if provemod.z3 is None:
         print("proofs need the Z3 solver: `sudo apt install python3-z3` or `pip install z3-solver`", file=sys.stderr)
         return 2
     p = res.proof
-    confirm(res, path, p)
+    if total and not as_json:
+        show_total(res, path)
+        return 0
+    confirm(res, path, p, p.obs + (p.arith if total else []))
     if as_json:
         print(json.dumps({'claims': [dict(o.to_dict(), trivial=o.trivial, confirmed=o.confirmed, other_trap=o.other_trap) for o in p.obs],
                           'loops': [{'fn': fn, 'line': s.line, 'status': st} for fn, s, st in p.loop_info],
                           'empty_gives': [{'fn': fn, 'line': g.line, 'give': g.src} for fn, g in p.empty_gives],
+                          'overflow': [dict(o.to_dict(), trivial=o.trivial, confirmed=o.confirmed) for o in p.arith],
+                          'total': {fn: [{'line': n.line if n is not None else None, 'why': w} for n, w in why]
+                                    for fn, why in p.total.items()},
                           'partial': p.partial}, ensure_ascii=False, indent=1))
         return 0
     for o in p.obs:
@@ -930,8 +982,10 @@ def cmd_prove(res, path, show_open=False, as_json=False):
     if not show_open and cnt['open']:
         print("`dovod prove FILE --open` lists the open ones (true or not — the prover could not tell).")
     print("What `holds for every input` means: whenever the function returns, the claim is true. Not covered:\n"
-          "Int overflow, Float, Map keys (`m[k]`), what a Text or List contains (only lengths are known),\n"
-          "and whether the contract says what you meant. Run-time checks stay on.")
+          "Float, Map keys (`m[k]`), what a loop did to the contents of a Text or List (only its length),\n"
+          "and whether the contract says what you meant. Int overflow is counted apart, below. Run-time checks stay on.")
+    if total_line(res):
+        print(total_line(res))
     return 0
 
 
@@ -1001,7 +1055,8 @@ def main(argv=None):
     if cmd != 'run':
         a = [x for x in a if x != '--json']
     show_open = '--open' in a
-    a = [x for x in a if x != '--open'] if cmd == 'prove' else a
+    show_total_ = cmd == 'prove' and '--total' in a
+    a = [x for x in a if x not in ('--open', '--total')] if cmd == 'prove' else a
     path = a[0]
     if cmd == 'card':
         res = analyse(path, run_examples=False)
@@ -1018,12 +1073,12 @@ def main(argv=None):
         cases = a[a.index('--cases') + 1]
     res = analyse(path, cases=cases)
     if cmd in ('check', 'trust', 'prove'):
-        run_proofs(res)
+        run_proofs(res, budget=PROVE_BUDGET if cmd == "prove" else None)
     if cmd == 'prove':
         if not res.ok:
             report(res, False)
             return 1
-        return cmd_prove(res, path, show_open, as_json)
+        return cmd_prove(res, path, show_open, as_json, show_total_)
     if cmd == 'check':
         report(res, as_json)
         return 0 if res.ok else 1

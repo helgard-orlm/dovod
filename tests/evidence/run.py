@@ -56,8 +56,33 @@ def proof():
   return x
 }
 ''')
-    claims = data('prove', 'shadow.dv')['claims']
+    claims = data('prove', 'shadow.dv')['claims']     # past the division, x is not zero
+    assert any(c['kind'] == 'give' and c['status'] == 'proved' for c in claims), claims
+    put('other.dv', '''fn first(m: Map[Text, Int], x: Int) -> Int
+  need x >= 0
+  give out > 0
+  ex first({"a": 1}, 1) == 1
+{
+  let _y = m["a"]
+  return x
+}
+''')
+    claims = data('prove', 'other.dv')['claims']
     assert any(c['kind'] == 'give' and not c['confirmed'] and c['other_trap'] for c in claims), claims
+    (root / 'modules/own').mkdir(parents=True)
+    put('modules/own/own.dv', '''module own
+
+fn own_third(x: Int) -> Int
+  ex own_third(9) == 3
+{ return x / 3 }
+''')
+    put('beside.dv', '''use own
+fn f(x: Int) -> Int
+  ex f(9) == 3
+{ return 27 / own_third(x) / 3 }
+''')
+    claims = data('prove', 'beside.dv')['claims']     # confirming a counterexample finds ./modules too
+    assert any(c['kind'] == 'div' and c['confirmed'] for c in claims), claims
     put('keys.dv', '''fn size(x: Text) -> Int
   give out == 2
   ex size("a") == 2
