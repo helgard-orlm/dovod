@@ -1,6 +1,7 @@
 #!/bin/sh
 # Dovod self-test: good programs must pass (also under sanitizers), bad ones must fail with the expected codes.
 cd "$(dirname "$0")/.." || exit 1
+export DOVOD_CACHE=0     # everything here is proved and run afresh; tests/world/run.sh tests the store
 fail=0
 for f in examples/hello.dv examples/shapes.dv examples/wordfreq.dv examples/bench.dv examples/player.dv tests/stress.dv tests/v02.dv; do
   bin/dovod check "$f" >/dev/null 2>&1 || { echo "FAIL (should pass): $f"; fail=1; }
@@ -274,6 +275,7 @@ UiChange(id: "name", arg: 0, value: "Пёи")'
 else echo "FAIL: build of tests/ui/window.dv --ui window"; fail=1; fi
 rm -f "$t"/w "$t"/w.png; rmdir "$t"
 DOVOD_PROOFS=0 bin/dovod check tests/strength_mem.dv 2>&1 | grep -q "notice 10 of 10" || { echo "FAIL: strength_mem.dv: memory-hungry mutant not stopped"; fail=1; }
+sh tests/world/run.sh >/dev/null || { echo "FAIL: tests/world/run.sh (run it for details)"; fail=1; }
 sh tests/agent.sh >/dev/null || { echo "FAIL: tests/agent.sh (run it for details)"; fail=1; }
 python3 tests/evidence/run.py || { echo "FAIL: evidence tests"; fail=1; }
 [ $fail = 0 ] && echo "all tests passed"

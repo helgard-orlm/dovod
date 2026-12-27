@@ -59,6 +59,11 @@ def pf(t):
     return PF.get(t) or cty(t)
 
 
+STAND_IN = {'print': 'sim_print({0})', 'read_line': 'sim_read_line()', 'read_file': 'sim_read_file({0})',
+            'write_file': 'sim_write_file({0}, {1})', 'args': 'L_Text_copy(sim_args)', 'now_ms': 'sim_now',
+            'rand_int': 'sim_rand_int({0}, {1}, {L})'}      # rt_sim.h
+
+
 class Scope:
     def __init__(self, kind):
         self.kind, self.owned = kind, []
@@ -591,6 +596,8 @@ class CGen:
 
     def builtin(self, e):
         n, L = e.name, self.loc(e)
+        if self.mode == 'test' and n in STAND_IN:      # an example never touches the real world
+            return STAND_IN[n].format(*[self.val(x) for x in e.args], L=L)
         if n == 'or_else':  # lazy: the default is computed only when the Opt is none
             o = self.plain(e.args[0].ty, self.val(e.args[0]))
             x = self.plain(e.ty)
@@ -803,7 +810,9 @@ class CGen:
         self.fn = f
         params = ', '.join(f"{self.cty(t)} v_{p}" for p, t in f.params) or 'void'
         ret = self.cty(f.ret)
-        mutable = self.mode == 'test' and f.ret != 'Void' and not f.uses and f.name != 'main' and not n.extern
+        judged = self.mode == 'test' and f.name != 'main' and not n.extern
+        shell = judged and bool(f.uses) and bool(n.exs)          # its examples run in the world of rt_sim.h
+        mutable = shell or judged and f.ret != 'Void' and not f.uses
         contract = bool(n.needs or n.gives) or mutable or n.extern
         impl = f"F_{f.name}__impl" if contract else f"F_{f.name}"
         mock = self.scenario.get('mocks', {}).get(f.name) if self.scenario else None
@@ -811,7 +820,11 @@ class CGen:
             self.start()
             self.gen_wrapper(f, 'F_' + mock, params, ret, False, protos, bodies)
             return
-        if n.extern:
+        if n.extern and f.uses and self.mode == 'test' and self.scenario is None and self.native_here(n.module):
+            impl = f"dv_nosim_{f.name}"
+            msg = f"`{f.name}` is native code of module {n.module}: an example has no stand-in for it"
+            self.stubs.append(f"static {ret} {impl}({params}) {{ dv_trap({cstr(msg)}, \"example\"); }}")
+        elif n.extern:
             # the body is `dv_<name>` in the module's native file: arguments are borrowed, the result is owned
             impl = f"dv_{f.name}"
             if not self.native_here(n.module):
@@ -836,7 +849,7 @@ class CGen:
         n = f.node
         self.emit(f"static {ret} {impl}({params})")
         tail = None if f.ret == 'Void' else f'dv_trap("reached the end of {f.name} without return", {self.loc(n)});'
-        self.mut_on = self.mode == 'test' and not f.uses and f.name != 'main' and bool(n.exs)
+        self.mut_on = self.mode == 'test' and f.name != 'main' and bool(n.exs)
         head = [f"DV_ENTER({self.fn_id[f.name]});"] if self.mode == 'test' else []
         self.block(n.body, 'fn', head=head, cov=self.newcov(n.line, 'fn body', n.body), tail=tail)
         self.mut_on = False
@@ -847,25 +860,34 @@ class CGen:
         extra = []
         if self.detailed() and n.needs:
             extra.append("const char *dv_call_site")
-        if self.trace and mutable:
+        traced = self.trace and mutable and not f.uses
+        if traced:
             extra.append("int dv_caller")
         if extra:
             params = ', '.join(([params] if params != 'void' else []) + extra)
         protos.append(f"static {ret} F_{f.name}({params});")
         self.start()
         self.scopes.append(Scope('fn'))
-        if self.trace and mutable:
+        if traced:
             self.emit(f"if (!dv_quiet && dv_caller == dv_owner) dv_direct[{self.fn_id[f.name]}] = 1;")
         for e in n.needs:
             c = self.val(e)
             prefix = "dv_origin = dv_call_site; " if self.detailed() else ""
             self.emit(f"if (!({c})) {{{prefix}dv_trap({cstr('need failed: ' + e.src + ' — in call to ' + f.name)}, {self.loc(e)}); }}")
         call = f"{impl}({', '.join('v_' + p for p, _ in f.params)})"
+        k = self.fn_id[f.name]
+        if mutable and f.uses:           # third mutant: the function does nothing at all
+            self.emit(f"if (dv_mut_mode == 3 && dv_mut_target == {k} && dv_depth[{k}] == 0) {{ dv_mut_fired++;")
+            self.frees(self.scopes)
+            self.emit("return; }" if f.ret == 'Void' else f"return ({ret}){{0}}; }}")
         if f.ret == 'Void':
-            self.emit(call + ";")
+            if mutable:
+                self.emit(f"if (dv_depth[{k}] == 0) dv_ran[{k}]++;")
+                self.emit(f"dv_depth[{k}]++; {call}; dv_depth[{k}]--;")
+            else:
+                self.emit(call + ";")
         else:
             if mutable:
-                k = self.fn_id[f.name]
                 self.emit(f"if (dv_depth[{k}] == 0) dv_ran[{k}]++;")
                 self.emit(f"dv_depth[{k}]++;")
                 self.emit(f"{ret} v_out = {call};")
@@ -892,10 +914,42 @@ class CGen:
         bodies.extend(self.declbuf + self.buf)
         bodies.append("}")
 
+    def world_before(self, w):
+        self.emit("sim_reset();")
+        for word, v in w.with_ if w is not None else ():
+            if word.val == 'files':
+                for key, data in v.entries:
+                    self.emit(f"sim_put({self.val(key)}, {self.val(data)});")
+            elif word.val in ('args', 'lines'):
+                self.emit(f"sim_{word.val} = {self.val(v, sink=True)};")
+            elif word.val == 'disk_full':
+                self.emit("sim_full = true;")
+            else:
+                self.emit(f"sim_{word.val} = {self.val(v)};" + (" sim_has_rand = true;" if word.val == 'rand' else ''))
+
+    def world_after(self, i, w):
+        for word, v in w.after_:
+            if word.val == 'files':
+                for key, data in v.entries:
+                    self.emit(f"if (!sim_file_is({i}, {self.val(key)}, {self.val(data)}, ok && !dv_quiet)) ok = false;")
+            else:
+                t = ('List', 'Text')
+                want = self.val(v)
+                self.emit(f"if (!{self.eq(t, 'sim_out', want)}) {{ if (ok && !dv_quiet) {{ dv_buf g = {{0}}, w = {{0}}; "
+                          f"dv_buf_puts(&g, \"printed \"); {self.show(t, '&g', 'sim_out')} {self.show(t, '&w', want)} "
+                          f'printf("EX\\t{i}\\tfail\\t%s\\t%s\\n", g.p, w.p); free(g.p); free(w.p); }} ok = false; }}')
+
     def gen_ex(self, i, e, bodies):
         self.start()
         self.scopes.append(Scope('fn'))
-        if e.k == 'Bin' and e.op == '==':
+        shell = bool(self.ck.fns[self.exs[i][0]].uses)
+        w = getattr(e, 'world', None)
+        if shell:
+            self.world_before(w)
+        if e.ty == 'Void':
+            self.emit(self.g(e)[0] + ";")
+            self.emit("bool ok = true;")
+        elif e.k == 'Bin' and e.op == '==':
             t = e.l.ty
             l, r = self.val(e.l), self.val(e.r)
             if not self.heap(t):
@@ -906,6 +960,8 @@ class CGen:
         else:
             self.emit(f"bool ok = {self.val(e)};")
             self.emit(f'if (!ok && !dv_quiet) printf("EX\\t{i}\\tfail\\n");')
+        if shell and w is not None:
+            self.world_after(i, w)
         self.frees(self.scopes)
         self.emit("return ok;")
         bodies.append(f"static bool EX_{i}(void) {{")
@@ -953,13 +1009,15 @@ class CGen:
         main = []
         if self.mode == 'test':
             for f in ck.fns.values():
-                if not f.uses and f.name != 'main' and (self.probe is None or f.name in self.probe):
+                if f.name != 'main' and (self.probe is None or f.name in self.probe):
                     for e in f.node.exs:
                         self.exs.append((f.name, e))
             for i, (_, e) in enumerate(self.exs):
                 self.gen_ex(i, e, bodies)
             E, F, M = len(self.exs), len(ck.fns), (len(self.bmuts) if self.probe is None else 0)
             main.append(f"static bool (*dv_ex_tab[{E + 1}])(void) = {{" + ', '.join(f"EX_{i}" for i in range(E)) + (", " if E else "") + "0};")
+            mut_modes = ', '.join('3' if ck.fns[fn].uses else '2' for fn, _ in self.exs)
+            main.append(f"static const int dv_ex_modes[{E + 1}] = {{" + mut_modes + (", " if E else "") + "0};")
             main.append(f"static const int dv_ex_fn[{E + 1}] = {{" + ', '.join(str(self.fn_id[fn]) for fn, _ in self.exs) + (", " if E else "") + "0};")
             main.append(f"static const int dv_bm_fn[{M + 2}] = {{0, " + ', '.join(str(self.fn_id[m['fn']]) for m in self.bmuts[:M]) + (", " if M else "") + "0};")
             main.append(f"static unsigned char dv_touch[{E + 1}][{F + 1}], dv_exok[{E + 1}]; static long long dv_exsteps[{E + 1}];")
@@ -974,7 +1032,7 @@ class CGen:
                 main.append("dv_owner = k; memset(dv_direct, 0, sizeof dv_direct);")
             if self.detailed():
                 main.append('dv_origin = "";')
-            mutate = '' if bounded else 'dv_mutate(i, k, dv_ex_tab[i]);'
+            mutate = '' if bounded else 'dv_mutate(i, k, dv_ex_tab[i], dv_ex_modes[i]);'
             main.append('  if (setjmp(dv_jmp) == 0) { if (dv_ex_tab[i]()) { printf("EX\\t%d\\tok\\n", i); '
                         'memcpy(dv_touch[i], dv_seen, sizeof dv_seen); dv_exsteps[i] = dv_steps; dv_exok[i] = 1; '
                         'if (!dv_ran[k]) printf("NORUN\\t%d\\n", i); ' + mutate + ' } } '
@@ -1013,10 +1071,11 @@ class CGen:
                 covdef.append(f"static int dv_owner; static unsigned char dv_direct[{F+1}];")
             mut = [f"static int dv_depth[{len(ck.fns) + 1}];", f"static int dv_ran[{len(ck.fns) + 1}];",
                    "static int dv_mut_mode, dv_mut_target = -1, dv_mut_fired, dv_quiet;",
-                   # run example i twice more, with f's outermost result replaced by the zero / perturbed value
-                   "static void dv_mutate(int i, int target, bool (*ex)(void)) {",
+                   # run example i again, with f's outermost result replaced by the zero / perturbed value
+                   # (and, for a function with effects, with f doing nothing at all)
+                   "static void dv_mutate(int i, int target, bool (*ex)(void), int modes) {",
                    "  int fired = 0, survived = 0;",
-                   "  for (int mode = 1; mode <= 2; mode++) {",
+                   "  for (int mode = 1; mode <= modes; mode++) {",
                    "    memset(dv_depth, 0, sizeof dv_depth); dv_mut_mode = mode; dv_mut_target = target; dv_mut_fired = 0; dv_quiet = 1;",
                    "    bool passed = false, trapped = false;",
                    "    if (setjmp(dv_jmp) == 0) passed = ex(); else trapped = true;",
@@ -1039,6 +1098,8 @@ class CGen:
         types = self.gen_types()
         pre = open(os.path.join(HERE, 'rt_pre.h')).read()
         post = open(os.path.join(HERE, 'rt_post.h')).read()
+        if self.mode == 'test':
+            post += open(os.path.join(HERE, 'rt_sim.h')).read()
         for mname, m in ck.modules.items():
             if self.native_here(mname):
                 post += f'\n// ---- module {mname}: native code\n' + native_source(m['native'])

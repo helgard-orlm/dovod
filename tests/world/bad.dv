@@ -1,0 +1,36 @@
+// Every example here is wrong in its own way; the function name says how.
+
+fn wrong_file(p: Text)
+  uses fs_write
+  ex wrong_file("a") after files {"a": "old"}
+{
+  let _ok = write_file(p, "new")
+}
+
+fn wrong_print()
+  uses io
+  ex wrong_print() after printed ["hello", "bye"]
+{
+  print("hello")
+}
+
+fn no_file(p: Text) -> Bool
+  uses fs_write
+  ex no_file("a") == false with disk_full after files {"a": "x"}
+{
+  return write_file(p, "x")
+}
+
+fn idle(p: Text)
+  uses fs_read
+  ex idle("a") with files {"a": "1"} after files {"a": "1"}
+{
+  let _t = read_file(p)
+}
+
+fn taut(p: Text) -> Bool
+  uses fs_write
+  ex taut("a") or true
+{
+  return write_file(p, "x")
+}

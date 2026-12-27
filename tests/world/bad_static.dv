@@ -1,0 +1,28 @@
+use files
+
+fn pure_world(n: Int) -> Int
+  ex pure_world(1) == 1 with now 5
+{
+  return n
+}
+
+fn no_after(p: Text)
+  uses fs_write
+  ex no_after(p: "a")
+{
+  let _ok = write_file(p, "x")
+}
+
+fn other_effect(p: Text) -> Bool
+  uses fs_write
+  ex now_ms() == 0 and other_effect("a")
+{
+  return write_file(p, "x")
+}
+
+fn wrong_type() -> Int
+  uses clock
+  ex wrong_type() == 1 with now "1"
+{
+  return now_ms()
+}

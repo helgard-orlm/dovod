@@ -11,7 +11,7 @@ import tempfile
 from .syntax import parse, Diag, DvError
 from .check import Checker, tystr
 from .cgen import CGen, native_source
-from . import prove as provemod
+from . import cache, prove as provemod
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -283,7 +283,7 @@ def analyse(path, run_examples=True, probe=None, trace=False, extra=None, cases=
     rep = {}
     for f in ck.fns.values():
         n = f.node
-        kind = 'shell' if (f.uses or f.name == 'main') else ('assumed' if n.assume else 'self-checked')
+        kind = 'shell' if (f.name == 'main' or f.uses and not n.exs) else ('assumed' if n.assume else 'self-checked')
         rep[f.name] = {'name': f.name, 'status': kind, 'uses': list(f.uses), 'examples': len(n.exs), 'passed': 0,
                        'blocks': 0, 'hit': 0, 'unreached': [], 'assume': n.assume[0] if n.assume else None,
                        'line': n.line, 'lines': n.end_line - n.line + 1, 'file': n.file,
@@ -299,13 +299,21 @@ def analyse(path, run_examples=True, probe=None, trace=False, extra=None, cases=
         tmp = tempfile.mkdtemp(prefix='dovod_')
         try:
             exe = os.path.join(tmp, 'test')
-            compile_c(csrc, exe, '-O0')
+            # DOVOD_CFLAGS (sanitizers) asks for a real run
+            key = None if os.environ.get('DOVOD_CFLAGS') else \
+                cache.run_id(csrc, shutil.which(TARGETS['native']), (), getattr(probe, 'bounded', False))
+            known = cache.recall_run(key)
+            if known is None:
+                compile_c(csrc, exe, '-O0')
             try:
-                out = subprocess.run([exe], capture_output=True, text=True, errors="replace", timeout=60,
+                out = subprocess.CompletedProcess(exe, 0, '\n'.join(known), '') if known is not None else \
+                      subprocess.run([exe], capture_output=True, text=True, errors="replace", timeout=60,
                                      preexec_fn=(trial_limits if getattr(probe, 'bounded', False) else big_stack)
                                      if os.name == 'posix' else None)
                 lines, crashed = out.stdout.splitlines(), out.returncode != 0
                 why = f"crashed (exit code {out.returncode}; e.g. stack overflow from deep recursion)"
+                if known is None and not crashed and not any(ln.startswith('BMSTOP') for ln in lines):
+                    cache.remember_run(key, lines)     # a run cut short by the clock is not an outcome
             except subprocess.TimeoutExpired as ex:
                 lines = (ex.stdout or b'').decode('utf-8', 'replace').splitlines()
                 crashed = True
@@ -352,8 +360,11 @@ def analyse(path, run_examples=True, probe=None, trace=False, extra=None, cases=
                     fn, e = gen.exs[int(p[1])]
                     res.diags.append(Diag('E-VACUOUS', e.file, e.line, e.col,
                                           f"this example also passes when `{fn}` returns a different value "
-                                          f"(zero or a perturbed result), so it does not pin down `{fn}`: `{e.src}`",
-                                          f"compare the result with a concrete expected value: `ex {fn}(...) == <value>`"))
+                                          f"(zero or a perturbed result), so it does not pin down `{fn}`: `{e.src}`"
+                                          if not ck.fns[fn].uses else
+                                          f"this example also passes when `{fn}` does nothing, so it does not pin down `{fn}`: `{e.src}`",
+                                          f"compare the result with a concrete expected value: `ex {fn}(...) == <value>`"
+                                          + (" — or say `after` what it must have changed" if ck.fns[fn].uses else '')))
                     rep[fn]['vacuous'] = rep[fn].get('vacuous', 0) + 1
             elif p[0] == 'COV':
                 c = gen.cov[int(p[1])]
@@ -549,6 +560,8 @@ def cmd_trust(res, path, witness=None):
             notes.append(f"ASSUMED: \"{f['assume']}\"")
         if st == 'shell':
             notes.append("effects: " + (', '.join(f['uses']) or 'none'))
+        elif f['uses'] and st != 'extern':
+            notes.append("effects: " + ', '.join(f['uses']) + " (its examples run in memory)")
         if st == 'extern':
             notes.append("native code" + (", effects: " + ', '.join(f['uses']) if f['uses'] else ''))
         if f['unreached']:
@@ -652,10 +665,13 @@ def outside(ck):
             what = '; '.join(m['effects'].values()) or 'native code'
             out.append(f"module `{name}`: {len(ext)} native function(s), {n} lines of C — {what}. "
                        "What that code really does is NOT checked here")
-    shells = [f.name for f in ck.fns.values() if (f.uses or f.name == 'main') and not f.node.extern
+    shells = [f.name for f in ck.fns.values() if (f.uses and not f.node.exs or f.name == 'main') and not f.node.extern
               and not (f.node.module and not ck.modules[f.node.module]['root'])]
     if shells:
         out.append("the shell functions themselves (" + ', '.join(shells) + "): they run only in the real program")
+    tried = [f.name for f in ck.fns.values() if f.uses and f.node.exs and not f.node.module]
+    if tried:
+        out.append("how a real disk, clock or console behaves under " + ', '.join(tried) + ": their examples ran in memory")
     out.append("whether the task was understood: examples by the code's author share the author's reading of it")
     return out
 
@@ -806,14 +822,14 @@ KIND_WORD = {'give': 'give', 'need': 'need at a call', 'index': 'index in range'
              'trap': 'trap unreachable', 'overflow': 'no Int overflow', 'pattern': 'pattern not empty'}
 
 
-def run_proofs(res, only=None, budget=None):
+def run_proofs(res, only=None, budget=None, again=False):
     """Proofs beyond examples (dovod/prove.py). Needs Z3; without it res.proof stays None.
     only = a set of function names to prove (default: every function of the program itself)."""
     res.proof = None
     if provemod.z3 is None or res.ck is None or not res.ok or os.environ.get('DOVOD_PROOFS') == '0':
         return
     own = {f['name'] for f in res.fns if not f['module'] and (only is None or f['name'] in only)}
-    p = provemod.prove(res.ck, only=own, budget=budget or PROOF_BUDGET)
+    p = provemod.prove(res.ck, only=own, budget=budget or PROOF_BUDGET, again=again)
     res.proof = p
     by = {f['name']: f for f in res.fns}
     for o in p.obs:
@@ -1018,6 +1034,7 @@ def main(argv=None):
         print(USAGE)
         return 0
     cmd, a = a[0], a[1:]
+    cache.ON = True
     if cmd == 'simulate':
         from .simulate import main as simulate
         return simulate(a)
@@ -1096,7 +1113,7 @@ def main(argv=None):
         cases = a[a.index('--cases') + 1]
     res = analyse(path, cases=cases)
     if cmd in ('check', 'trust', 'prove'):
-        run_proofs(res, budget=PROVE_BUDGET if cmd == "prove" else None)
+        run_proofs(res, budget=PROVE_BUDGET if cmd == "prove" else None, again=cmd == "prove")
     if cmd == 'prove':
         if not res.ok:
             report(res, False)

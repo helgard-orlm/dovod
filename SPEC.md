@@ -1,4 +1,4 @@
-# Dovod 0.7 — the whole language
+# Dovod 0.8 — the whole language
 
 Dovod ("довод": an argument, a piece of evidence) is a small compiled language designed for AI
 agents to write and for humans to trust. This file is the complete specification; read it once and
@@ -104,8 +104,8 @@ Clauses sit between the signature and the body, one per line, any order:
 
 Rules:
 - A pure function with neither `ex` nor `assume` does not compile.
-- A function with effects cannot have `ex` (examples must be repeatable). It is a **shell**: keep it
-  thin and put logic into pure functions.
+- A function with effects may have `ex`: they run in a small world in memory, never the real one (see
+  **Examples with effects**). Without `ex` it is a **shell**: keep it thin and put logic into pure functions.
 - `uses` must list exactly the effects the function performs, itself or through callees — no more, no less.
 - Statuses in `dovod trust`: `self-checked` (its own examples pass and reach every block) · `partial`
   (some block never ran — the report names the line) · `assumed` · `shell` · `witnessed` /
@@ -120,6 +120,36 @@ Rules:
   JSON reports `witness_ok` separately from the program check. A function becomes `witnessed`
   (if it was `self-checked`) or `witness-failed` (if any of those examples fails); `assumed` and
   `partial` stay as they are, with the witness result in the notes.
+
+**Examples with effects.** `with` says what the world holds before the call, `after` what the call must leave
+behind. Both are optional and may start the next line:
+
+```
+fn bump(path: Text) -> Int
+  uses fs_read, fs_write
+  ex bump("n") == 6 with files {"n": "5"} after files {"n": "6"}
+  ex bump("n") == 1 after files {"n": "1"}                     // no such file yet
+  ex bump("n") == -1 with files {"n": "5"}, disk_full after files {"n": "5"}
+{ … }
+
+fn stamp(log: Text)                                            // returns nothing: `after` is required
+  uses clock, fs_write
+  ex stamp("log") with now 1000 after files {"log": "1000"}
+{ … }
+```
+
+- `with`: `files {"path": "contents"}` · `disk_full` (every `write_file` returns false) · `now 1000` (a clock that
+  stands still) · `lines ["a", "b"]` (what `read_line` gives, then `none`) · `args ["x"]` · `rand 4` (what every
+  `rand_int` returns; it must lie inside lo..hi). Left out: no files, `now 0`, no lines, no arguments, `rand` = lo.
+- `after`: `files {"path": "contents"}` (exactly this in each file named; other files are not looked at) ·
+  `printed ["one", "two"]` (everything printed, one item per `print`).
+- Paths are compared as text: `"a"` and `"./a"` are two files. Every example starts from its own world.
+- The rule that an example must be able to fail holds here too, with one more mutant: the function that does
+  nothing at all. `ex idle("a") with files {"a": "1"} after files {"a": "1"}` is `E-VACUOUS`.
+- Only the core effects have stand-ins. A function that `uses` a module's own effect (`disk`, `audio`, …) cannot
+  have `ex`, and an example that reaches native code of a module (`files_append`, `proc_sleep`) traps and says so.
+- `main` has no examples: `dovod simulate` runs the whole program with a scenario.
+- What is not shown: how a real disk, clock or console behaves.
 
 **Strength.** After the examples pass, the compiler makes small changes to each exampled function's
 body, one at a time — an Int/Float literal +1, `true`↔`false`, `<`↔`<=`, `>`↔`>=`, `==`↔`!=`, `+`↔`-`,
@@ -160,6 +190,12 @@ what it did to the length. A check that passed is known afterwards.
 **What a proof means, plainly:** whenever the function returns, the claim is true. It does not cover
 Float, Map keys (`m[k]`), or whether the contract says what you meant — a proof is exactly as
 strong as the `give` it proves. Run-time checks stay on. `DOVOD_PROOFS=0` skips the proofs in `check`.
+**Remembered.** A function is proved again only when something its proof read has changed: its own text, a contract
+or a small helper it calls, a type, a constant. Moving it in the file, or changing its examples, does not count.
+So the first `check` of a large program may take half a minute and the next ones about as long as the edit
+deserves; a `check` that ran out of time goes on where it stopped. `prove` also tries again what the solver gave
+up on. Examples are run again when the generated code differs in any way. The store is
+`~/.cache/dovod/cache.db` (`DOVOD_CACHE=DIR` moves it, `DOVOD_CACHE=0` turns it off); deleting it is always safe.
 
 **Total.** Int overflow is a claim of its own, counted apart (`7 of 12 Int operations cannot overflow`): a
 function whose `give` is proved can still trap on huge numbers. A pure function is marked `total` in
@@ -410,7 +446,7 @@ network. Simulation is a testing tool for trusted project code. It does not sand
 | `f"n = {n}"`, `str(n)`             | `"n = " + show(n)`                                                     |
 | `sorted(xs)`, `dict`, `set`        | `sort(xs)`, `Map[K, V]`, `Map[K, Bool]`                                |
 
-## Not in 0.7 (deliberately small)
+## Not in 0.8 (deliberately small)
 
 (`with` became a keyword in 0.2.) Generics for user functions, closures, namespaces, a formatter, hand-written
 proofs (the prover's are automatic and stop at what it can show). Network, processes, files beyond read/write, Unicode text, JSON and dates are modules

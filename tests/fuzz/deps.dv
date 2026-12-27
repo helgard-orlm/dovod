@@ -1,0 +1,172 @@
+// For fuzz_cache.py: verdicts that depend on everything a verdict can depend on.
+
+const limit: Int = 10
+const name: Text = "abc"
+
+record Span {
+  lo: Int
+  hi: Int
+}
+
+enum Shape {
+  Dot
+  Bar(len: Int)
+  Box(w: Int, h: Int)
+}
+
+enum Mark {
+  Blank
+  Flag(on: Int)
+}
+
+fn clamp(x: Int) -> Int
+  assume "only proofs here"
+  give out >= 0
+  give out <= limit
+{
+  if x < 0 { return 0 }
+  if x > limit { return limit }
+  return x
+}
+
+fn half(x: Int) -> Int                    // looked into: no contract, a small body
+  assume "only proofs here"
+{
+  return x / 2
+}
+
+fn quarter(x: Int) -> Int
+  assume "only proofs here"
+{
+  return half(half(x))
+}
+
+fn count(n: Int) -> Int                   // not looked into (a loop): only the contract is known
+  assume "only proofs here"
+  need n >= 0
+  need n <= 100
+  give out >= 0
+  give out <= 3
+{
+  var i = 0
+  while i < n and i < 3 {
+    i = i + 1
+  }
+  return i
+}
+
+fn small(n: Int) -> Bool
+  assume "only proofs here"
+{
+  return n <= 5
+}
+
+fn guarded(n: Int) -> Int
+  assume "only proofs here"
+  need small(n)
+  give out <= 6
+{
+  return n + 1
+}
+
+fn uses_const(xs: List[Int]) -> Int
+  assume "only proofs here"
+  need len(xs) == 11
+{
+  return xs[limit]
+}
+
+fn uses_text() -> Int
+  assume "only proofs here"
+{
+  return byte(name, 2)
+}
+
+fn uses_clamp(x: Int, xs: List[Int]) -> Int
+  assume "only proofs here"
+  need len(xs) > 10
+{
+  return xs[clamp(x)]
+}
+
+fn uses_quarter(x: Int) -> Int
+  assume "only proofs here"
+  need x >= 40
+  give out >= 10
+{
+  return quarter(x)
+}
+
+fn uses_count(xs: List[Int]) -> Int
+  assume "only proofs here"
+  need len(xs) == 4
+{
+  return xs[count(100)]
+}
+
+fn uses_guarded() -> Int
+  assume "only proofs here"
+{
+  return guarded(5) + guarded(clamp(3) - 5)
+}
+
+fn uses_span(s: Span) -> Int
+  assume "only proofs here"
+  need s.lo <= s.hi
+  need s.lo >= 0
+  give out >= 0
+{
+  return s.hi - s.lo
+}
+
+fn uses_shape(s: Shape) -> Int
+  assume "only proofs here"
+  give out >= 0
+{
+  match s {
+    Dot => { return 0 }
+    Bar(len) => { return max(len, 0) }
+    Box(w, h) => { return max(w, h) - min(w, h) }
+  }
+}
+
+fn shows_span(s: Span) -> Int             // wrong on purpose: the input shown names every field
+  assume "only proofs here"
+  give out > 0
+{
+  return s.lo
+}
+
+fn shows_mark(m: Mark) -> Int             // wrong on purpose: only a Flag breaks it
+  assume "only proofs here"
+  give out > 0
+{
+  match m {
+    Blank => { return 1 }
+    Flag => { return 0 }
+  }
+}
+
+fn is_box(s: Shape) -> Bool
+  assume "only proofs here"
+{
+  return s == Box(w: 1, h: 1)
+}
+
+fn tag(n: Int) -> Shape
+  assume "only proofs here"
+{
+  if n > 0 { return Bar(len: n) }
+  return Dot
+}
+
+fn uses_tag(n: Int) -> Int
+  assume "only proofs here"
+  give out >= 0
+{
+  return uses_shape(tag(n))
+}
+
+fn main() uses io {
+  print(show(uses_text()))
+}

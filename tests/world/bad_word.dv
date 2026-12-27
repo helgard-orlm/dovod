@@ -1,0 +1,6 @@
+fn f() -> Int
+  uses clock
+  ex f() == 1 with time 1
+{
+  return now_ms()
+}

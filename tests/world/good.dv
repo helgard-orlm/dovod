@@ -1,0 +1,62 @@
+// Examples of functions with effects: each one runs in a small world in memory (`with` … `after` …).
+
+fn bump(path: Text) -> Int
+  uses fs_read, fs_write
+  ex bump("n") == 6 with files {"n": "5"} after files {"n": "6"}
+  ex bump("n") == 1 after files {"n": "1"}                       // no file yet
+  ex bump("n") == -1 with files {"n": "5"}, disk_full after files {"n": "5"}
+  ex bump("n") == 1
+    with files {"n": "junk", "other": "7"}
+    after files {"n": "1", "other": "7"}
+{
+  let n = or_else(parse_int(or_else(read_file(path), "0")), 0) + 1
+  if write_file(path, show(n)) { return n }
+  return 0 - 1
+}
+
+fn stamp(log: Text, what: Text)
+  uses clock, fs_read, fs_write
+  ex stamp("log", "start") with now 1000 after files {"log": "1000 start\n"}
+  ex stamp("log", "stop") with now 2500, files {"log": "1000 start\n"} after files {"log": "1000 start\n2500 stop\n"}
+{
+  let _ok = write_file(log, or_else(read_file(log), "") + show(now_ms()) + " " + what + "\n")
+}
+
+fn waited(since: Int, ms: Int) -> Bool
+  uses clock
+  ex waited(100, 50) == true with now 150
+  ex waited(100, 50) == false with now 149
+{
+  return now_ms() - since >= ms
+}
+
+fn ask(question: Text) -> Text
+  uses io
+  ex ask("name?") == "Ann" with lines ["Ann", "Bob"] after printed ["name?"]
+  ex ask("name?") == "nobody" after printed ["name?"]
+{
+  print(question)
+  return or_else(read_line(), "nobody")
+}
+
+fn first_arg() -> Text
+  uses env
+  ex first_arg() == "a.txt" with args ["a.txt", "b"]
+  ex first_arg() == ""
+{
+  let a = args()
+  if len(a) > 0 { return a[0] }
+  return ""
+}
+
+fn roll() -> Int
+  uses rand
+  ex roll() == 4 with rand 4
+  ex roll() == 1
+{
+  return rand_int(1, 6)
+}
+
+fn main() uses io, fs_read, fs_write, clock {
+  print(show(bump("build/test_world_n")) + show(waited(0, 1)))
+}

@@ -55,6 +55,17 @@ class Node:
         self.__dict__.update(kw)
 
 
+class World:
+    """What an example of a function with effects starts from (`with`) and must leave behind (`after`).
+    Not a Node: walks over the example's own expression do not enter it."""
+    def __init__(self):
+        self.with_, self.after_ = [], []        # (word token, value expression or None)
+
+
+WORLD_WITH = {'files': ('Map', 'Text', 'Text'), 'disk_full': None, 'now': 'Int', 'rand': 'Int',
+              'args': ('List', 'Text'), 'lines': ('List', 'Text')}
+WORLD_AFTER = {'files': ('Map', 'Text', 'Text'), 'printed': ('List', 'Text')}
+
 KEYWORDS = {
     'fn', 'record', 'enum', 'const', 'use', 'let', 'var', 'if', 'else', 'while', 'for', 'in',
     'match', 'return', 'break', 'continue', 'and', 'or', 'not', 'true', 'false', 'none', 'some',
@@ -460,6 +471,33 @@ class Parser:
     def clause_text(self, start_tok):
         return self.src[start_tok.pos:self.peek().pos].strip()
 
+    def p_world(self, e):
+        """The world of an example: `with files {"a": "1"}, now 5 after files {"a": "2"}`. The words after `with`
+        and `after` are words only here; `with` and `after` may start the next line."""
+        def begins(kind, val):
+            i = self.i
+            while self.t[i].kind == 'nl':
+                i += 1
+            if self.t[i].kind != kind or self.t[i].val != val:
+                return False
+            self.i = i + 1
+            return True
+        for part, kind, words in (('with', 'kw', WORLD_WITH), ('after', 'id', WORLD_AFTER)):
+            if not begins(kind, part):
+                continue
+            if e.__dict__.get('world') is None:
+                e.world = World()
+            while True:
+                at = self.expect('id')
+                if at.val not in words:
+                    self.fail(f"unknown word `{at.val}` in `{part}`", f"`{part}` takes: " + ', '.join(words), tok=at)
+                if any(w.val == at.val for w, _ in e.world.__dict__[part + '_']):
+                    self.fail(f"`{at.val}` is given twice", "put everything in one", tok=at)
+                e.world.__dict__[part + '_'].append((at, None if at.val == 'disk_full' else self.p_expr()))
+                if not self.accept('op', ','):
+                    break
+                self.skip_nl()
+
     def p_fn(self, extern=False):
         at = self.next()
         name = self.expect('id').val
@@ -494,7 +532,9 @@ class Parser:
             else:
                 st = self.peek()
                 e = self.p_expr()
-                e.src = self.clause_text(st)
+                if tok.val == 'ex':
+                    self.p_world(e)
+                e.src = re.sub(r'(//[^\n]*)?\n\s*', ' ', self.clause_text(st))
                 {'need': needs, 'give': gives, 'ex': exs}[tok.val].append(e)
         if self.at('op', '->'):
             self.fail("the return type goes right after the parameters, before `uses` and the clauses",
@@ -766,7 +806,8 @@ class Parser:
                 idx = self.p_expr()
                 self.expect('op', ']')
                 e = Node('Index', tok, e=e, i=idx)
-            elif self.accept('kw', 'with'):
+            elif self.at('kw', 'with') and self.t[self.i + 1].kind == 'op' and self.t[self.i + 1].val == '{':
+                self.next()
                 self.expect('op', '{')
                 self.skip_nl()
                 fields = []

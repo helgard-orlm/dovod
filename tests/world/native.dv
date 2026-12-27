@@ -1,0 +1,8 @@
+use files
+
+fn log(p: Text) -> Bool
+  uses fs_write
+  ex log("a") == true
+{
+  return files_append(p, "x")
+}

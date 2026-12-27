@@ -224,7 +224,8 @@ The core stays one page; everything task-specific is a module (`dovod modules` l
 
 ## Status
 
-Version 0.7, an experiment. 0.7: Int overflow as a claim, contents of Text and List in proofs, `total` functions,
+Version 0.8, an experiment. 0.8: examples for functions with effects (files, clock and console in memory), and
+proofs and example runs remembered between checks. 0.7: Int overflow as a claim, contents of Text and List in proofs, `total` functions,
 a fuzzer for the prover. 0.6: proofs beyond examples (`dovod prove`, a `proof` column in `trust`, a line in `check`;
 optional, needs Z3), and a hole `?name` names the contract the value must keep. 0.5: `dovod check` reports syntax errors all at once (every lexical slip, the first error of each top-level item, up to 10) instead of stopping at the first, and names a character literal with several characters inside (`'\\\\'`) as such — both from an exam where a model spent one round of checking per repeated `;`. 0.4 added `Map[K, V]`, `sort`, several variants in one `match` arm, and diagnostics that recognise habits from other languages (`all(x for ...)`, `+=`, `xs[-1]`, `a if c else b`, `.split()`, `None`…) and say what Dovod writes instead — they came from watching other models write Dovod. Not in it yet: generics for user functions, closures, namespaces, hand-written proofs. Related work that shares ideas: Vera (contracts + Z3 for LLM-written code), Hylo (mutable value semantics), Koka (effect types).
 

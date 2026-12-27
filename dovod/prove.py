@@ -25,9 +25,12 @@ How (so the claims stay honest):
     (no loop, call or unknown in between), it is a real input and the claim is reported as
     `refuted`, with the input. Otherwise it is `open`.
 """
+import hashlib
 import itertools
+import os
 import time
 
+from . import cache as store, syntax
 from .syntax import text_literal
 
 try:
@@ -40,6 +43,7 @@ TIMEOUT_MS = 2000
 REST_BUDGET = 5.0        # seconds past the deadline for the claims that only `overflow` / `total` count
 QUICK_MS, FULL_MS = 100, 600     # per claim, in the two rounds of check_all
 INVARIANT_MS = 400       # per guessed loop invariant: there are dozens, and the true ones are easy
+PROBES = 16              # uncertain divisions worth running, per function and per program
 CONT_MAX = 120           # parts of a Text/List remembered; past it the contents are forgotten
 
 
@@ -102,8 +106,13 @@ class Path:
 
 
 class Prover:
+    """The proof of ONE function. It shares nothing with the proofs of the others, so its result depends only on
+    what it read of the program (self.ck is a store.Reads, which keeps the list)."""
+
     def __init__(self, ck):
         self.ck = ck
+        self.late = False            # the time limit cut something short: the result is not final
+        self.gave_up = False         # the solver answered "unknown" somewhere: more time may settle it
         self.obs = []
         self.facts = []              # true facts about fresh unknowns (lengths >= 0, contracts of calls)
         self.fact_vars, self.by_var = [], {}
@@ -410,6 +419,7 @@ class Prover:
             if r == z3.sat:
                 break
         if r == z3.unknown:
+            self.gave_up = True
             return 'open', None, False
         m = s.model()
         if exact:                                      # a readable input, if there is one: short, printable
@@ -432,43 +442,44 @@ class Prover:
                     return True
         return False
 
-    def check_all(self, deadline=None):
-        """Two rounds, so that a few hard claims cannot eat the time of many easy ones: a quick try at
-        each, then the full effort for what is left. Claims come before `overflow` and `total` extras."""
-        main = [o for o in self.obs if not (o.contract or o.kind == 'overflow')]
-        rest = [o for o in self.obs if o.contract or o.kind == 'overflow']
-        for ob in main + rest:
+    def claims(self, extra):
+        """extra: `overflow` and what only `total` counts; otherwise the claims proper."""
+        return [o for o in self.obs if (o.contract or o.kind == 'overflow') == extra]
+
+    def quick(self, extra):
+        """First round: a quick try at each claim."""
+        limit = None if self.deadline is None else self.deadline + REST_BUDGET
+        for ob in self.claims(extra):
             conds, goal, nf = ob.formula
             ob.trivial = z3.is_true(z3.simplify(goal))
-            late = deadline is not None and time.time() > deadline + REST_BUDGET
+            late = limit is not None and time.time() > limit
             if ob.trivial or not late and self.solve(_plain(conds), goal, nf, ms=QUICK_MS, hidden=ob.hidden)[0] == 'proved':
                 ob.status = 'proved'
-        probes_left = 16
-        for obs, extra in ((main, 0), (rest, REST_BUDGET)):
-            for ob in obs:
-                if ob.status is not None:
-                    continue
-                if deadline is not None and time.time() > deadline + extra:
-                    ob.status = 'skipped'
-                    if obs is main:
-                        self.partial = True
-                    else:
-                        self.rest_partial = True
-                    continue
-                conds, goal, nf = ob.formula
-                ob.status, m, ob.exact = self.solve(conds, goal, nf, full=True, ms=FULL_MS, hidden=ob.hidden)
-                if ob.status == 'refuted':
+
+    def thorough(self, extra):
+        """Second round: the full effort for what is left."""
+        limit = None if self.deadline is None else self.deadline + (REST_BUDGET if extra else 0)
+        for ob in self.claims(extra):
+            if ob.status is not None:
+                continue
+            if limit is not None and time.time() > limit:
+                ob.status = 'skipped'
+                self.late = True
+                continue
+            conds, goal, nf = ob.formula
+            ob.status, m, ob.exact = self.solve(conds, goal, nf, full=True, ms=FULL_MS, hidden=ob.hidden)
+            if ob.status == 'refuted':
+                ob.args = self.literals(m, ob.fn)
+                ob.model = self.describe(m, ob.fn)
+            elif m is not None and self.probes_left and ob.kind == 'div' and not ob.contract:
+                # The path may depend on a loop while the divisor is fixed
+                # by inputs. Only a matching trap can confirm this guess.
+                names = _free_names(goal)
+                if names and names <= self.inputs:
                     ob.args = self.literals(m, ob.fn)
-                    ob.model = self.describe(m, ob.fn)
-                elif m is not None and probes_left and ob.kind == 'div' and not ob.contract:
-                    # The path may depend on a loop while the divisor is fixed
-                    # by inputs. Only a matching trap can confirm this guess.
-                    names = _free_names(goal)
-                    if names and names <= self.inputs:
-                        ob.args = self.literals(m, ob.fn)
-                        if ob.args is not None:
-                            ob.candidate = self.describe(m, ob.fn)
-                            probes_left -= 1
+                    if ob.args is not None:
+                        ob.candidate = self.describe(m, ob.fn)
+                        self.probes_left -= 1
 
     def describe(self, m, fn):
         """Show the counterexample in terms of the function's parameters."""
@@ -615,94 +626,40 @@ class Prover:
         return '…'
 
     # ---------- driver
-    def run(self, only=None, budget=None):
-        self.param_syms = {}
-        self.partial = self.rest_partial = False
-        deadline = self.deadline = time.time() + budget if budget else None
-        for f in self.ck.fns.values():
-            n = f.node
-            if n.extern or (only is not None and f.name not in only):
-                continue
-            if deadline is not None and time.time() > deadline:
-                self.partial = True
-                break
-            self.fn = f.name
-            env = {}
-            syms = []
-            for pn, pt in f.params:
-                s = self.fresh(pt, pn, inp=True)
-                env[pn] = s
-                syms.append((pn, s))
-            self.param_syms[f.name] = syms
-            path = Path([])
-            self.cur_fn = f
-            self.pure = not f.uses and f.name != "main"
-            for e in n.needs:
-                self.contract(e, env, path)          # what can trap in the need itself: for `total`
-                mark = len(self.obs)                 # the need ran without trapping, or the body never starts
-                c = self.cond(e, env, path)
-                del self.obs[mark:]
-                path = path.plus(c)
-            self.empty_give_check(f, env, path)
-            self.calls.setdefault(f.name, set())
-            self.block(n.body, env, path, loop=None)
-        self.check_all(deadline)
-        # one obligation per place (an assignment `xs[i].x = v` reads and writes the same place)
-        # and a `give` is run at every `return`: the worst verdict is the verdict of the place
+    def walk(self, f, deadline=None):
+        """Run the function on unknown inputs: collects its claims, still without verdicts."""
+        self.deadline = deadline
+        self.probes_left = PROBES
+        self.fn = f.name
+        n = f.node
+        env, syms = {}, []
+        for pn, pt in f.params:
+            s = self.fresh(pt, pn, inp=True)
+            env[pn] = s
+            syms.append((pn, s))
+        self.param_syms = {f.name: syms}
+        path = Path([])
+        self.cur_fn = f
+        self.pure = not f.uses and f.name != "main"
+        for e in n.needs:
+            self.contract(e, env, path)          # what can trap in the need itself: for `total`
+            mark = len(self.obs)                 # the need ran without trapping, or the body never starts
+            c = self.cond(e, env, path)
+            del self.obs[mark:]
+            path = path.plus(c)
+        self.empty_give_check(f, env, path)
+        self.calls.setdefault(f.name, set())
+        self.block(n.body, env, path, loop=None)
+
+    def verdicts(self):
+        """One claim per place (an assignment `xs[i].x = v` reads and writes the same place)
+        and a `give` is run at every `return`: the worst verdict is the verdict of the place."""
         seen, rank = {}, ('proved', 'skipped', 'open', 'refuted')
         for ob in self.obs:
             k = (ob.fn, ob.kind, ob.node.line, ob.node.col, ob.what, ob.contract)
             if k not in seen or rank.index(ob.status) > rank.index(seen[k].status):
                 seen[k] = ob
-        uniq = list(seen.values())
-        self.arith = [o for o in uniq if o.kind == 'overflow' and not o.contract]
-        self.inner = [o for o in uniq if o.contract]
-        self.obs = [o for o in uniq if o.kind != 'overflow' and not o.contract]
-        self.total = self.totals()
-        return self.obs
-
-    def totals(self):
-        """Pure function -> what stops it from being `total` ([] = total): for every input its `need`
-        allows it returns, its `give` holds and nothing traps (short of memory or stack running out)."""
-        why = {}
-        for name in self.calls:
-            f = self.ck.fns[name]
-            if f.uses or name == 'main' or name not in self.param_syms:
-                continue
-            why[name] = []
-        for ob in self.obs + self.arith + self.inner:
-            if ob.fn in why and ob.status != 'proved':
-                word = {'refuted': 'fails', 'skipped': 'not tried'}.get(ob.status, 'open')
-                example = f" — for {ob.fn}({ob.model})" if ob.status == 'refuted' and ob.model else ''
-                why[ob.fn].append((ob.node, f"{word}: {ob.what}" + example))
-        for fn, s, st in self.loop_info:
-            if fn in why and st != 'ends':
-                why[fn].append((s, 'this loop is not shown to end'))
-        seen = set()
-        for fn, node, w in self.gaps:
-            if fn in why and (fn, node.line, node.col, w) not in seen:
-                seen.add((fn, node.line, node.col, w))
-                why[fn].append((node, w))
-        for fn in why:                                 # recursion: no measure is looked for
-            todo, reach = list(self.calls[fn]), set()
-            while todo:
-                g = todo.pop()
-                if g not in reach:
-                    reach.add(g)
-                    todo += self.calls.get(g, ())
-            if fn in reach:
-                why[fn].append((self.ck.fns[fn].node, 'it calls itself: not shown to end'))
-        own = {fn: list(w) for fn, w in why.items()}
-        changed = True
-        while changed:                                 # a caller is total only if everything it calls is
-            changed = False
-            for fn in why:
-                for g in sorted(self.calls[fn]):
-                    if g != fn and (g not in own or why[g]) and not any(n is None and x == g for n, x in why[fn]):
-                        why[fn].append((None, g))
-                        changed = True
-        return {fn: [(n, x if n is not None else f"calls `{x}`, which is not total") for n, x in w]
-                for fn, w in why.items()}
+        return list(seen.values())
 
     def empty_give_check(self, f, env, path):
         """A give that holds for ANY result of the right type says nothing about the body (Lean's
@@ -949,6 +906,7 @@ class Prover:
             entry[count] = a0           # at the first check of a `for i in a..b`, i is a
         cands = self.surviving(cands, [(entry, path)]) if path.alive else cands
         late = self.deadline is not None and time.time() > self.deadline
+        self.late |= late
         for _ in range(0 if late else 8):       # out of time: no invariants, the rest stays sound
             mark = (len(self.obs), len(self.loop_info))
             h, inner, info, ends = self.loop_pass(s, env, path, changed, cands, bounds)
@@ -1008,6 +966,7 @@ class Prover:
                 s.push()
                 s.add(z3.Not(z3.And(*[g for _, g in left])))
                 r = s.check()
+                self.gave_up |= r == z3.unknown
                 if r == z3.unsat:
                     s.pop()
                     nxt = left
@@ -1023,6 +982,7 @@ class Prover:
                             nxt.append(x)
                             continue
                         if time.time() > stop:
+                            self.gave_up = True
                             continue
                         s.push()
                         s.add(z3.Not(x[1]))
@@ -1372,6 +1332,7 @@ class Prover:
         mark = (len(self.obs), len(self.loop_info), len(self.gaps))
         saved = (self.cur_fn, self.pure, self.force_quiet)
         self.inline_stack.append(g.name)
+        self.ck.body(g.name)
         self.collect.append([])
         self.cur_fn, self.pure, self.force_quiet = g, True, quiet or self.force_quiet
         try:
@@ -1751,10 +1712,148 @@ def _src(e):
     return '…'
 
 
-def prove(ck, only=None, budget=None):
-    """Returns a Prover with .obs (obligations with status), .loop_info, .empty_gives — or None if Z3 is missing."""
+class Proofs:
+    """The verdicts about a program, function by function. In .obs the claims, in .arith Int operations that must
+    fit, in .inner what can trap inside a contract; .total: see totals()."""
+
+    def __init__(self, ck):
+        self.ck = ck
+        self.obs, self.arith, self.inner = [], [], []
+        self.loop_info, self.gaps, self.empty_gives, self.calls = [], [], [], {}
+        self.partial = self.rest_partial = False
+
+    def add(self, fn, obs, loops, gaps, empty_gives, calls):
+        self.arith += [o for o in obs if o.kind == 'overflow' and not o.contract]
+        self.inner += [o for o in obs if o.contract]
+        self.obs += [o for o in obs if o.kind != 'overflow' and not o.contract]
+        self.loop_info += [(fn, n, st) for n, st in loops]
+        self.gaps += [(fn, n, why) for n, why in gaps]
+        self.empty_gives += [(fn, g) for g in empty_gives]
+        self.calls[fn] = set(calls)
+
+    def finish(self):
+        self.partial |= any(o.status == 'skipped' for o in self.obs)
+        self.rest_partial |= any(o.status == 'skipped' for o in self.arith + self.inner)
+        for o in [o for o in self.obs + self.arith if o.candidate is not None][PROBES:]:
+            o.candidate = o.args = None          # each guess is compiled and run: a few per program
+        self.total = self.totals()
+        return self
+
+    def totals(self):
+        """Pure function -> what stops it from being `total` ([] = total): for every input its `need`
+        allows it returns, its `give` holds and nothing traps (short of memory or stack running out)."""
+        why = {}
+        for name in self.calls:
+            if not self.ck.fns[name].uses and name != 'main':
+                why[name] = []
+        for ob in self.obs + self.arith + self.inner:
+            if ob.fn in why and ob.status != 'proved':
+                word = {'refuted': 'fails', 'skipped': 'not tried'}.get(ob.status, 'open')
+                example = f" — for {ob.fn}({ob.model})" if ob.status == 'refuted' and ob.model else ''
+                why[ob.fn].append((ob.node, f"{word}: {ob.what}" + example))
+        for fn, s, st in self.loop_info:
+            if fn in why and st != 'ends':
+                why[fn].append((s, 'this loop is not shown to end'))
+        seen = set()
+        for fn, node, w in self.gaps:
+            if fn in why and (fn, node.line, node.col, w) not in seen:
+                seen.add((fn, node.line, node.col, w))
+                why[fn].append((node, w))
+        for fn in why:                                 # recursion: no measure is looked for
+            todo, reach = list(self.calls[fn]), set()
+            while todo:
+                g = todo.pop()
+                if g not in reach:
+                    reach.add(g)
+                    todo += self.calls.get(g, ())
+            if fn in reach:
+                why[fn].append((self.ck.fns[fn].node, 'it calls itself: not shown to end'))
+        own = {fn: list(w) for fn, w in why.items()}
+        changed = True
+        while changed:                                 # a caller is total only if everything it calls is
+            changed = False
+            for fn in why:
+                for g in sorted(self.calls[fn]):
+                    if g != fn and (g not in own or why[g]) and not any(n is None and x == g for n, x in why[fn]):
+                        why[fn].append((None, g))
+                        changed = True
+        return {fn: [(n, x if n is not None else f"calls `{x}`, which is not total") for n, x in w]
+                for fn, w in why.items()}
+
+
+def version():
+    """What besides the program decides a verdict: this prover (its source) and the solver."""
+    h = hashlib.sha256(z3.get_version_string().encode())
+    for f in (__file__, syntax.__file__, store.__file__):
+        with open(f, 'rb') as src:
+            h.update(src.read())
+    return h.hexdigest()[:32]
+
+
+def remembered(r, fn):
+    obs = []
+    for d in r['obs']:
+        o = Ob(fn, d['kind'], d['node'], d['what'])
+        for a in store.OB + ('clause',):
+            setattr(o, a, d[a])
+        obs.append(o)
+    return obs, r['loops'], r['gaps'], r['empty_gives'], r['calls']
+
+
+def score(obs, loops):
+    return sum(o.status == 'proved' for o in obs) + sum(st == 'ends' for _, st in loops)
+
+
+def prove(ck, only=None, budget=None, again=False):
+    """Returns Proofs, or None if Z3 is missing. again: retry the remembered functions where the solver had given up."""
     if z3 is None:
         return None
-    p = Prover(ck)
-    p.run(only, budget)
-    return p
+    deadline = time.time() + budget if budget else None
+    out = Proofs(ck)
+    cache = store.Cache(version()) if store.ON else None
+    ok = {}
+
+    def inlinable(g):
+        if g.name not in ok:
+            ok[g.name] = Prover(ck).inlinable(g)
+        return ok[g.name]
+    if cache is not None:
+        cache.begin(ck, inlinable)
+    order, known, provers = [], {}, {}
+    for f in ck.fns.values():
+        if f.node.extern or (only is not None and f.name not in only):
+            continue
+        order.append(f)
+        r = cache.lookup(f) if cache is not None else None
+        if r is not None:
+            known[f.name] = remembered(r, f.name)
+            if not (again and r['gave_up']):
+                continue
+        if deadline is not None and time.time() > deadline:
+            if r is None:
+                out.partial = True
+            continue
+        p = provers[f.name] = Prover(store.Reads(ck))
+        p.walk(f, deadline)
+    # Quick tries first, so that a few hard claims cannot eat the time of many easy ones;
+    # the claims before `overflow` and the `total` extras.
+    for step, extra in (('quick', False), ('quick', True), ('thorough', False), ('thorough', True)):
+        for p in provers.values():
+            getattr(p, step)(extra)
+    for f in order:
+        p = provers.get(f.name)
+        if p is not None:
+            mine = (p.verdicts(), [(n, st) for _, n, st in p.loop_info], [(n, why) for _, n, why in p.gaps],
+                    [g for _, g in p.empty_gives], p.calls[f.name])
+            better = f.name not in known or score(*mine[:2]) >= score(*known[f.name][:2])
+            if better:
+                if cache is not None and not p.late:
+                    unsettled = any(o.status == 'open' for o in mine[0]) or any(st != 'ends' for _, st in mine[1])
+                    cache.store(f, p.ck, *mine, gave_up=p.gave_up and unsettled)
+                known[f.name] = mine
+        if f.name in known:
+            out.add(f.name, *known[f.name])
+    if cache is not None:
+        out.cached = cache.hits
+        cache.close()
+    return out.finish()

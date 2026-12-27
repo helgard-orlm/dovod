@@ -11,6 +11,8 @@ Nothing checks these; a bug here can make a wrong program look right.
 - **The C runtime** (`rt_pre.h`, `rt_post.h`) and **the C compiler**.
 - **The prover** (`prove.py`) **and Z3.** There is no proof certificate to recheck. The prover is fuzzed (below), not proved.
 - **The native code of modules.** An `extern` function is believed to do what its signature and effects say.
+- **The store of earlier verdicts** (`~/.cache/dovod/cache.db`). Whoever can write to it can make a claim look
+  proved. For a verdict that must stand on its own (another author's program, a release) run with `DOVOD_CACHE=0`.
 - **You**, for every `assume`. `dovod trust` lists each one and everything that depends on it.
 
 If the prover is wrong, the program still stops at the run-time check instead of going on with bad data: `proved`
@@ -22,6 +24,8 @@ removes no check. So a prover bug costs a false promise, not silent damage.
 - Anything about Float: division by zero, NaN, rounding. Float claims stay open.
 - That a Map key exists (`m[k]`), or what a Map holds.
 - What a loop did to the contents of a Text or List. Its length is followed, its elements are forgotten.
+- What an example of a function with effects shows about the real world. It ran against files and a clock in memory:
+  no permissions, no folders, no half-written file, no other program, and time stands still.
 - Int overflow: counted apart, see `dovod prove FILE --total`.
 
 ## What `total` does not say
@@ -45,6 +49,9 @@ removes no check. So a prover bug costs a false promise, not silent damage.
 - `tests/prove/*.dv`: functions with known outcomes, wrong ones included.
 - `tests/fuzz/fuzz_prove.py`: random programs; everything called proved or total is run on boundary inputs.
   A trap there is a lie. While 0.7 was written it found three mistakes in the new prover; all are fixed.
+- `tests/fuzz/fuzz_cache.py`: edits programs at random and compares every remembered verdict with a fresh one.
+  With `--break` the store ignores one kind of change (a contract, a helper's body, a constant, a type); the
+  comparison has to notice each.
 - `tests/fuzz/sabotage.py`: breaks the prover in six known ways, including letting a result bound escape its branch. The fuzzer has to notice each.
 
 Fuzzing finds lies, it does not show there are none.

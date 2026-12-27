@@ -1,6 +1,6 @@
 """Dovod: static checker. Types, names, effects, evidence rules. Annotates the AST for cgen."""
 import difflib
-from .syntax import Diag
+from .syntax import Diag, WORLD_WITH, WORLD_AFTER
 
 ERR = '?'
 SCALARS = ('Int', 'Float', 'Bool', 'Text')
@@ -143,7 +143,7 @@ def ast_key(e):
         if isinstance(e, (list, tuple)):
             return tuple(ast_key(x) for x in e)
         return e
-    skip = ('file', 'line', 'col', 'ty', 'src', 'ref', 'builtin', 'effectful', 'variant')
+    skip = ('file', 'line', 'col', 'ty', 'src', 'world', 'ref', 'builtin', 'effectful', 'variant')
     return (e.k,) + tuple((k, ast_key(v)) for k, v in sorted(e.__dict__.items()) if k not in skip)
 
 
@@ -211,6 +211,7 @@ class Checker:
         self.scopes = []
         self.cur = None
         self.pure_ctx = None  # 'ex' | 'need' | 'give' when checking a clause
+        self.stand_in = ()    # effects an example may have: the world in memory answers them
         self.loop_depth = 0
         self.late = []  # findings that must not stop the examples from running
 
@@ -464,28 +465,69 @@ class Checker:
                 self.err('E-MAIN', n, "`main` takes no parameters and returns nothing")
             if n.exs:
                 self.err('E-EVIDENCE', n.exs[0], "`main` cannot have examples")
-        elif pure:
+        elif n.exs and not pure and not set(f.uses) <= set(EFFECTS):
+            other = ', '.join(u for u in f.uses if u not in EFFECTS)
+            self.err('E-EVIDENCE', n.exs[0],
+                     f"`{f.name}` does `{other}`: examples have stand-ins only for files, the clock, the console, "
+                     f"arguments and randomness",
+                     "move the logic into a function without it, with examples; keep this one a thin shell")
+        elif pure or n.exs:
             self.scopes = [{}]
             for e in n.exs:
-                self.clause(e, 'ex')
-                if e.k == 'Bin' and e.op in ('==', '!=', '<', '<=', '>', '>=') and ast_key(e.l) == ast_key(e.r):
-                    # reported after the examples run, so it does not hide the other findings
-                    self.late.append(Diag('E-VACUOUS', e.file, e.line, e.col,
-                                          "both sides of this comparison are the same expression, so it pins down nothing",
-                                          f"compare with a concrete expected value: `ex {f.name}(...) == <value>`"))
-                elif not calls_fn(e, f.name):
-                    self.err('E-EVIDENCE', e, f"this example does not call `{f.name}`, so it proves nothing about it",
-                             f"write it as `ex {f.name}(...) == expected`")
-            if not n.exs and not n.assume:
+                self.example(e, f, pure)
+            if pure and not n.exs and not n.assume:
                 self.err('E-EVIDENCE', n, f"pure function `{f.name}` has no evidence",
                          f"add at least one `ex {f.name}(...) == expected` line before the body "
                          f"(or `assume \"why it cannot be exampled\"`)")
-        else:
-            if n.exs:
-                self.err('E-EVIDENCE', n.exs[0],
-                         f"`{f.name}` has effects, so examples cannot run at check time",
-                         "move the logic into a pure function with examples; keep this one a thin shell")
         self.cur = None
+
+    def example(self, e, f, pure):
+        w = getattr(e, 'world', None)
+        if w is not None:
+            if pure:
+                self.err('E-EVIDENCE', e, f"`{f.name}` has no effects: its example needs no `with` / `after`",
+                         f"write `ex {f.name}(...) == expected`")
+            self.world(w)
+        after = w is not None and bool(w.after_)
+        self.stand_in = f.uses
+        if f.ret == 'Void':              # nothing to compare: what it left behind is the evidence
+            if e.k != 'Call' or e.name != f.name:
+                self.err('E-EVIDENCE', e, f"`{f.name}` returns nothing: its example is one call of it",
+                         f"write `ex {f.name}(...) after files {{\"path\": \"contents\"}}` (or `after printed [\"line\"]`)")
+            else:
+                self.pure_ctx = 'ex'
+                self.expr(e, None, stmt=True)
+                self.pure_ctx = None
+                if not after:
+                    self.err('E-EVIDENCE', e, f"`{f.name}` returns nothing, so this example cannot fail",
+                             "say what it must leave behind: `after files {\"path\": \"contents\"}` or `after printed [\"line\"]`")
+            self.stand_in = ()
+            return
+        self.clause(e, 'ex')
+        self.stand_in = ()
+        if not after and e.k == 'Bin' and e.op in ('==', '!=', '<', '<=', '>', '>=') and ast_key(e.l) == ast_key(e.r):
+            # reported after the examples run, so it does not hide the other findings
+            self.late.append(Diag('E-VACUOUS', e.file, e.line, e.col,
+                                  "both sides of this comparison are the same expression, so it pins down nothing",
+                                  f"compare with a concrete expected value: `ex {f.name}(...) == <value>`"))
+        elif not calls_fn(e, f.name):
+            self.err('E-EVIDENCE', e, f"this example does not call `{f.name}`, so it proves nothing about it",
+                     f"write it as `ex {f.name}(...) == expected`")
+
+    def world(self, w):
+        for given, types in ((w.with_, WORLD_WITH), (w.after_, WORLD_AFTER)):
+            for word, v in given:
+                if v is None:
+                    continue
+                want = types[word.val]
+                self.pure_ctx = 'ex'
+                t = self.expr(v, want)
+                self.pure_ctx = None
+                if not same(t, want):
+                    self.err('E-TYPE', v, f"`{word.val}` must be {tystr(want)}, got {tystr(t)}")
+                elif isinstance(want, tuple) and v.k not in ('MapLit', 'ListLit'):
+                    self.err('E-EVIDENCE', v, f"write the {word.val} out here: a reader must see the whole example",
+                             '`files {"path": "contents"}`' if want[0] == 'Map' else f'`{word.val} ["one", "two"]`')
 
     def check_extern(self, f):
         """An extern fn: its body is native code. Only simple types cross the border."""
@@ -1150,6 +1192,8 @@ class Checker:
         return ERR
 
     def effect(self, e, eff):
+        if self.pure_ctx == 'ex' and eff in self.stand_in:
+            return
         if self.pure_ctx:
             self.err('E-EFFECT', e, f"`{self.pure_ctx}` must be pure but `{e.name}` does `{eff}`")
         else:

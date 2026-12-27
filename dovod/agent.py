@@ -420,7 +420,7 @@ def compare_evidence(path, old_src, before, after, touched):
                 changes.extend(f'{name}: {sign}{key} {v}' for v in values)
             if (key in ('ex', 'give') and removed) or (key in ('need', 'uses', 'assume') and added):
                 risks.append(f'{name}: changed {key}')
-        if was['ex'] and (old.ret != new.ret or [t for _, t in old.params] != [t for _, t in new.params] or new.uses):
+        if was['ex'] and (old.ret != new.ret or [t for _, t in old.params] != [t for _, t in new.params] or sorted(new.uses) != sorted(old.uses)):
             skipped.append(name + ': incompatible signature')
         elif set(was['ex']) - set(now['ex']):
             replay[name] = set(was['ex']) - set(now['ex'])
